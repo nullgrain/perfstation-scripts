@@ -85,6 +85,16 @@ def _is_master_runner(runner: Any) -> bool:
     return master_cls is not None and runner is not None and isinstance(runner, master_cls)
 
 
+def _is_worker_stopped(runner: Any, user_count: int) -> bool:
+    if user_count > 0:
+        return False
+    state = getattr(runner, "state", None)
+    if state is not None:
+        return state in ("stopped", "ready", "init")
+    worker_state = getattr(runner, "worker_state", None)
+    return worker_state not in ("spawning", "running")
+
+
 def _sleep(seconds: float) -> None:
     if seconds <= 0:
         return
@@ -333,6 +343,8 @@ class PerfStationJtlWriter:
         self._drained_workers: Set[str] = set()
         self._user_timeline = _UserCountTimeline()
         self._run_active: bool = False
+        self._run_id: Optional[str] = None
+        self._active_run_id: Optional[str] = None
         self.incomplete_worker_drain: bool = False
         self._file: Optional[TextIO] = None
         self._writer: Optional[Any] = None
@@ -344,7 +356,9 @@ class PerfStationJtlWriter:
         if _is_worker_runner(self.runner):
             events.request.add_listener(self._on_request)
             events.report_to_master.add_listener(self._on_report_to_master)
+            events.test_start.add_listener(self._on_worker_test_start)
             if self._ack_supported:
+                self.runner.register_message("perfstation_jtl_start", self._on_master_start_run)
                 self.runner.register_message("perfstation_jtl_ack", self._on_ack)
                 self.runner.register_message("perfstation_jtl_drain", self._on_drain_request)
         elif _is_master_runner(self.runner):
@@ -460,6 +474,25 @@ class PerfStationJtlWriter:
         if client_id:
             self._seen_workers.add(str(client_id))
 
+    def _reset_worker_state(self, run_id: Optional[str] = None) -> None:
+        self._buffer.clear()
+        self._in_flight.clear()
+        self._in_flight_seq = None
+        if run_id is not None:
+            self._active_run_id = run_id
+
+    def _on_worker_test_start(self, environment: Any = None, **_kw: Any) -> None:
+        del environment
+        self._reset_worker_state()
+
+    def _on_master_start_run(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
+        del environment
+        payload = getattr(msg, "data", msg) if msg is not None else {}
+        if isinstance(payload, dict):
+            run_id = payload.get("run_id")
+            if run_id and run_id != self._active_run_id:
+                self._reset_worker_state(str(run_id))
+
     def _prepare_worker_payload(self) -> Dict[str, Any]:
         if not self._ack_supported and self._in_flight:
             self._in_flight.clear()
@@ -471,10 +504,13 @@ class PerfStationJtlWriter:
             self._buffer.clear()
             self._in_flight_seq = self._next_seq
             self._next_seq += 1
-        return {
+        payload: Dict[str, Any] = {
             "perfstation_jtl_samples": list(self._in_flight),
             "perfstation_jtl_seq": self._in_flight_seq,
         }
+        if self._active_run_id is not None:
+            payload["perfstation_jtl_run_id"] = self._active_run_id
+        return payload
 
     def _on_report_to_master(self, client_id: str, data: Dict[str, Any]) -> None:
         del client_id
@@ -485,16 +521,35 @@ class PerfStationJtlWriter:
     def _on_ack(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
         del environment
         payload = getattr(msg, "data", msg) if msg is not None else {}
-        if isinstance(payload, dict) and payload.get("seq") == self._in_flight_seq:
+        if not isinstance(payload, dict):
+            return
+        ack_run_id = payload.get("run_id")
+        if ack_run_id is not None and self._active_run_id is not None and ack_run_id != self._active_run_id:
+            return
+        if payload.get("seq") == self._in_flight_seq:
             self._in_flight.clear()
             self._in_flight_seq = None
 
     def _on_drain_request(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
-        del environment, msg
+        del environment
         if not callable(getattr(self.runner, "send_message", None)):
             return
+        msg_data = getattr(msg, "data", msg) if msg is not None else {}
+        if isinstance(msg_data, dict):
+            drain_run_id = msg_data.get("run_id")
+            if drain_run_id and self._active_run_id and drain_run_id != self._active_run_id:
+                self._reset_worker_state(str(drain_run_id))
+            elif drain_run_id and self._active_run_id is None:
+                self._active_run_id = str(drain_run_id)
+
+        runner_state = getattr(self.runner, "state", None)
         worker_state = getattr(self.runner, "worker_state", None)
-        if worker_state in ("spawning", "running") or self._current_user_count() > 0:
+        is_running = (
+            runner_state in ("spawning", "running")
+            or (runner_state is None and worker_state in ("spawning", "running"))
+            or self._current_user_count() > 0
+        )
+        if is_running and runner_state != "stopped":
             stop_fn = getattr(self.runner, "stop", None)
             if callable(stop_fn):
                 stop_fn()
@@ -502,14 +557,15 @@ class PerfStationJtlWriter:
                 while self._current_user_count() > 0 and time.monotonic() < wait_deadline:
                     _sleep(0.05)
 
-        worker_stopped = (
-            getattr(self.runner, "worker_state", None) not in ("spawning", "running")
-            and self._current_user_count() == 0
+        worker_stopped = _is_worker_stopped(self.runner, self._current_user_count())
+        run_id_fields: Dict[str, Any] = (
+            {"perfstation_jtl_run_id": self._active_run_id} if self._active_run_id is not None else {}
         )
         if self._in_flight:
             self.runner.send_message(
                 "perfstation_jtl_flush",
                 {
+                    **run_id_fields,
                     "perfstation_jtl_samples": list(self._in_flight),
                     "perfstation_jtl_seq": self._in_flight_seq,
                     "final": not bool(self._buffer),
@@ -524,6 +580,7 @@ class PerfStationJtlWriter:
             self.runner.send_message(
                 "perfstation_jtl_flush",
                 {
+                    **run_id_fields,
                     "perfstation_jtl_samples": batch,
                     "perfstation_jtl_seq": seq,
                     "final": True,
@@ -534,6 +591,7 @@ class PerfStationJtlWriter:
             self.runner.send_message(
                 "perfstation_jtl_flush",
                 {
+                    **run_id_fields,
                     "final": True,
                     "worker_stopped": worker_stopped,
                 },
@@ -543,6 +601,15 @@ class PerfStationJtlWriter:
         self, client_id: str, data: Dict[str, Any], is_final: bool = False
     ) -> None:
         self._seen_workers.add(client_id)
+        incoming_run_id = data.get("perfstation_jtl_run_id")
+        if incoming_run_id is not None and self._run_id is not None and incoming_run_id != self._run_id:
+            logger.warning(
+                "PerfStation JTL writer ignored stale payload from worker %s (run_id=%s != active=%s)",
+                client_id,
+                incoming_run_id,
+                self._run_id,
+            )
+            return
         if is_final and bool(data.get("worker_stopped", True)):
             self._drained_workers.add(client_id)
         if not self._run_active:
@@ -560,7 +627,10 @@ class PerfStationJtlWriter:
         seq = data.get("perfstation_jtl_seq")
         if seq is not None:
             if callable(getattr(self.runner, "send_message", None)):
-                self.runner.send_message("perfstation_jtl_ack", {"seq": seq}, client_id=client_id)
+                ack_payload: Dict[str, Any] = {"seq": seq}
+                if self._run_id is not None:
+                    ack_payload["run_id"] = self._run_id
+                self.runner.send_message("perfstation_jtl_ack", ack_payload, client_id=client_id)
             if seq <= self._last_worker_seq.get(client_id, 0):
                 return
             self._last_worker_seq[client_id] = seq
@@ -619,7 +689,13 @@ class PerfStationJtlWriter:
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
         self.written_rows = 0
         self.incomplete_worker_drain = False
+        self._run_id = uuid.uuid4().hex
         self._run_active = True
+
+        clients = getattr(self.runner, "clients", None)
+        if isinstance(clients, MutableMapping) and callable(getattr(self.runner, "send_message", None)):
+            for worker_id in list(clients.keys()):
+                self.runner.send_message("perfstation_jtl_start", {"run_id": self._run_id}, client_id=str(worker_id))
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         path = self._resolve_output_path()
@@ -659,8 +735,9 @@ class PerfStationJtlWriter:
 
         can_drain = self._ack_supported and callable(getattr(self.runner, "send_message", None))
         if can_drain:
+            drain_payload = {"run_id": self._run_id} if self._run_id is not None else {}
             for worker_id in target_workers:
-                self.runner.send_message("perfstation_jtl_drain", {}, client_id=worker_id)
+                self.runner.send_message("perfstation_jtl_drain", drain_payload, client_id=worker_id)
             deadline = time.monotonic() + self.stop_wait_seconds
             while time.monotonic() < deadline:
                 if target_workers.issubset(self._drained_workers):

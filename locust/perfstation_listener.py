@@ -22,6 +22,7 @@ import math
 import os
 import socket
 import time
+import uuid
 from collections.abc import MutableMapping
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import quote, urlparse
@@ -62,6 +63,16 @@ def _is_worker_runner(runner: Any) -> bool:
 def _is_master_runner(runner: Any) -> bool:
     master_cls, _ = _get_runner_classes()
     return master_cls is not None and runner is not None and isinstance(runner, master_cls)
+
+
+def _is_worker_stopped(runner: Any, user_count: int) -> bool:
+    if user_count > 0:
+        return False
+    state = getattr(runner, "state", None)
+    if state is not None:
+        return state in ("stopped", "ready", "init")
+    worker_state = getattr(runner, "worker_state", None)
+    return worker_state not in ("spawning", "running")
 
 
 def _get_gevent():
@@ -271,6 +282,7 @@ class PerfStationListener:
         idempotency_key: Optional[str] = None,
         flush_size: int = MAX_BATCH_SIZE,
         max_buffer_size: int = 10000,
+        max_monitor_size: int = 2000,
         flush_interval: float = 1.0,
         monitor_interval: float = 5.0,
         enable_monitoring: bool = True,
@@ -291,6 +303,8 @@ class PerfStationListener:
             raise ValueError(f"flush_size must be between 1 and {MAX_BATCH_SIZE}")
         if max_buffer_size < 1:
             raise ValueError("max_buffer_size must be at least 1")
+        if max_monitor_size < 1:
+            raise ValueError("max_monitor_size must be at least 1")
         if flush_interval <= 0:
             raise ValueError("flush_interval must be positive")
         if monitor_interval <= 0:
@@ -320,6 +334,7 @@ class PerfStationListener:
         self.idempotency_key = idempotency_key
         self.flush_size = flush_size
         self.max_buffer_size = max_buffer_size
+        self.max_monitor_size = max_monitor_size
         self.flush_interval = flush_interval
         self.monitor_interval = monitor_interval
         self.enable_monitoring = enable_monitoring
@@ -346,9 +361,12 @@ class PerfStationListener:
         self._in_flight_seq: Optional[int] = None
         self._next_seq: int = 1
         self._last_worker_seq: Dict[str, int] = {}
+        self._worker_dropped_samples: Dict[str, int] = {}
         self._seen_workers: Set[str] = set()
         self._drained_workers: Set[str] = set()
         self._user_timeline = _UserCountTimeline()
+        self._run_id: Optional[str] = None
+        self._active_run_id: Optional[str] = None
         self._item_id: Optional[str] = None
         self._ingestion_token: Optional[str] = None
         self._stopping: bool = False
@@ -357,6 +375,7 @@ class PerfStationListener:
         self._flush_timed_out: bool = False
         self._incomplete_worker_drain: bool = False
         self._buffer_overflowed: bool = False
+        self._monitor_overflowed: bool = False
         self._failed_batches: int = 0
         self._dropped_samples: int = 0
         self._sent_samples: int = 0
@@ -368,7 +387,9 @@ class PerfStationListener:
         if _is_worker_runner(self.runner):
             events.request.add_listener(self._on_request)
             events.report_to_master.add_listener(self._on_report_to_master)
+            events.test_start.add_listener(self._on_worker_test_start)
             if self._ack_supported:
+                self.runner.register_message("perfstation_listener_start", self._on_master_start_run)
                 self.runner.register_message("perfstation_listener_ack", self._on_ack)
                 self.runner.register_message("perfstation_listener_drain", self._on_drain_request)
         elif _is_master_runner(self.runner):
@@ -396,13 +417,13 @@ class PerfStationListener:
 
     @property
     def dropped_samples(self) -> int:
-        return self._dropped_samples
+        return self._dropped_samples + sum(self._worker_dropped_samples.values())
 
     @property
     def has_delivery_errors(self) -> bool:
         return (
             self._failed_batches > 0
-            or self._dropped_samples > 0
+            or self.dropped_samples > 0
             or self._flush_timed_out
             or self._incomplete_worker_drain
             or self._buffer_overflowed
@@ -568,6 +589,44 @@ class PerfStationListener:
         if client_id:
             self._seen_workers.add(str(client_id))
 
+    def _enqueue_monitor(self, entries: List[Dict[str, Any]]) -> None:
+        if not entries:
+            return
+        self._monitor.extend(entries)
+        overflow = len(self._monitor) - self.max_monitor_size
+        if overflow > 0:
+            del self._monitor[:overflow]
+            if not self._monitor_overflowed:
+                self._monitor_overflowed = True
+                logger.warning(
+                    "PerfStation listener monitor buffer reached max_monitor_size=%d; dropping oldest entries",
+                    self.max_monitor_size,
+                )
+
+    def _reset_worker_state(self, run_id: Optional[str] = None) -> None:
+        self._samples.clear()
+        self._monitor.clear()
+        self._in_flight_samples.clear()
+        self._in_flight_monitor.clear()
+        self._in_flight_seq = None
+        self._dropped_samples = 0
+        self._buffer_overflowed = False
+        self._monitor_overflowed = False
+        if run_id is not None:
+            self._active_run_id = run_id
+
+    def _on_worker_test_start(self, environment: Any = None, **_kw: Any) -> None:
+        del environment
+        self._reset_worker_state()
+
+    def _on_master_start_run(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
+        del environment
+        payload = getattr(msg, "data", msg) if msg is not None else {}
+        if isinstance(payload, dict):
+            run_id = payload.get("run_id")
+            if run_id and run_id != self._active_run_id:
+                self._reset_worker_state(str(run_id))
+
     def _prepare_worker_payload(self, client_id: str) -> Dict[str, Any]:
         if not self._ack_supported and (self._in_flight_samples or self._in_flight_monitor):
             self._in_flight_samples.clear()
@@ -582,16 +641,24 @@ class PerfStationListener:
                 monitor_entry = self._collect_monitor_sample(client_id or self.hostname)
                 if monitor_entry is not None:
                     self._in_flight_monitor.append(monitor_entry)
-            if not self._in_flight_samples and not self._in_flight_monitor:
-                return {}
-            self._in_flight_seq = self._next_seq
-            self._next_seq += 1
+            if self._in_flight_samples or self._in_flight_monitor:
+                self._in_flight_seq = self._next_seq
+                self._next_seq += 1
 
-        payload: Dict[str, Any] = {"perfstation_seq": self._in_flight_seq}
-        if self._in_flight_samples:
-            payload["perfstation_samples"] = list(self._in_flight_samples)
-        if self._in_flight_monitor:
-            payload["perfstation_monitor"] = list(self._in_flight_monitor)
+        payload: Dict[str, Any] = {}
+        if self._in_flight_samples or self._in_flight_monitor:
+            payload["perfstation_seq"] = self._in_flight_seq
+            if self._in_flight_samples:
+                payload["perfstation_samples"] = list(self._in_flight_samples)
+            if self._in_flight_monitor:
+                payload["perfstation_monitor"] = list(self._in_flight_monitor)
+
+        if self._dropped_samples > 0 or self._buffer_overflowed:
+            payload["perfstation_dropped_samples"] = self._dropped_samples
+            payload["perfstation_buffer_overflowed"] = self._buffer_overflowed
+
+        if payload and self._active_run_id is not None:
+            payload["perfstation_run_id"] = self._active_run_id
         return payload
 
     def _on_report_to_master(self, client_id: str, data: Dict[str, Any]) -> None:
@@ -602,17 +669,36 @@ class PerfStationListener:
     def _on_ack(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
         del environment
         payload = getattr(msg, "data", msg) if msg is not None else {}
-        if isinstance(payload, dict) and payload.get("seq") == self._in_flight_seq:
+        if not isinstance(payload, dict):
+            return
+        ack_run_id = payload.get("run_id")
+        if ack_run_id is not None and self._active_run_id is not None and ack_run_id != self._active_run_id:
+            return
+        if payload.get("seq") == self._in_flight_seq:
             self._in_flight_samples.clear()
             self._in_flight_monitor.clear()
             self._in_flight_seq = None
 
     def _on_drain_request(self, environment: Any = None, msg: Any = None, **_kw: Any) -> None:
-        del environment, msg
+        del environment
         if not callable(getattr(self.runner, "send_message", None)):
             return
+        msg_data = getattr(msg, "data", msg) if msg is not None else {}
+        if isinstance(msg_data, dict):
+            drain_run_id = msg_data.get("run_id")
+            if drain_run_id and self._active_run_id and drain_run_id != self._active_run_id:
+                self._reset_worker_state(str(drain_run_id))
+            elif drain_run_id and self._active_run_id is None:
+                self._active_run_id = str(drain_run_id)
+
+        runner_state = getattr(self.runner, "state", None)
         worker_state = getattr(self.runner, "worker_state", None)
-        if worker_state in ("spawning", "running") or self._current_user_count() > 0:
+        is_running = (
+            runner_state in ("spawning", "running")
+            or (runner_state is None and worker_state in ("spawning", "running"))
+            or self._current_user_count() > 0
+        )
+        if is_running and runner_state != "stopped":
             stop_fn = getattr(self.runner, "stop", None)
             if callable(stop_fn):
                 stop_fn()
@@ -620,14 +706,19 @@ class PerfStationListener:
                 while self._current_user_count() > 0 and time.monotonic() < wait_deadline:
                     _sleep(0.05)
 
-        worker_stopped = (
-            getattr(self.runner, "worker_state", None) not in ("spawning", "running")
-            and self._current_user_count() == 0
-        )
+        worker_stopped = _is_worker_stopped(self.runner, self._current_user_count())
         client_id = str(getattr(self.runner, "client_id", None) or self.hostname)
+        common_fields: Dict[str, Any] = {}
+        if self._active_run_id is not None:
+            common_fields["perfstation_run_id"] = self._active_run_id
+        if self._dropped_samples > 0 or self._buffer_overflowed:
+            common_fields["perfstation_dropped_samples"] = self._dropped_samples
+            common_fields["perfstation_buffer_overflowed"] = self._buffer_overflowed
+
         has_in_flight = bool(self._in_flight_samples or self._in_flight_monitor)
         if has_in_flight:
             in_flight_payload: Dict[str, Any] = {
+                **common_fields,
                 "perfstation_seq": self._in_flight_seq,
                 "final": not bool(self._samples),
                 "worker_stopped": worker_stopped,
@@ -644,6 +735,7 @@ class PerfStationListener:
             seq = self._next_seq
             self._next_seq += 1
             final_payload: Dict[str, Any] = {
+                **common_fields,
                 "perfstation_seq": seq,
                 "perfstation_samples": batch,
                 "final": True,
@@ -657,11 +749,29 @@ class PerfStationListener:
         elif not has_in_flight:
             self.runner.send_message(
                 "perfstation_listener_flush",
-                {"final": True, "worker_stopped": worker_stopped},
+                {**common_fields, "final": True, "worker_stopped": worker_stopped},
             )
 
     def _ingest_worker_payload(self, client_id: str, data: Dict[str, Any], is_final: bool = False) -> None:
         self._seen_workers.add(client_id)
+        incoming_run_id = data.get("perfstation_run_id")
+        if incoming_run_id is not None and self._run_id is not None and incoming_run_id != self._run_id:
+            logger.warning(
+                "PerfStation listener ignored stale payload from worker %s (run_id=%s != active=%s)",
+                client_id,
+                incoming_run_id,
+                self._run_id,
+            )
+            return
+
+        worker_dropped = _coerce_non_negative_int(data.get("perfstation_dropped_samples"))
+        if worker_dropped:
+            prev_dropped = self._worker_dropped_samples.get(client_id, 0)
+            if worker_dropped > prev_dropped:
+                self._worker_dropped_samples[client_id] = worker_dropped
+        if data.get("perfstation_buffer_overflowed"):
+            self._buffer_overflowed = True
+
         if is_final and bool(data.get("worker_stopped", True)):
             self._drained_workers.add(client_id)
         if not self._collection_enabled or self._run_closed or self._stopping:
@@ -681,7 +791,10 @@ class PerfStationListener:
         seq = data.get("perfstation_seq")
         if seq is not None:
             if callable(getattr(self.runner, "send_message", None)):
-                self.runner.send_message("perfstation_listener_ack", {"seq": seq}, client_id=client_id)
+                ack_payload: Dict[str, Any] = {"seq": seq}
+                if self._run_id is not None:
+                    ack_payload["run_id"] = self._run_id
+                self.runner.send_message("perfstation_listener_ack", ack_payload, client_id=client_id)
             if seq <= self._last_worker_seq.get(client_id, 0):
                 return
             self._last_worker_seq[client_id] = seq
@@ -701,9 +814,9 @@ class PerfStationListener:
 
         monitor_payload = data.get("perfstation_monitor")
         if isinstance(monitor_payload, list):
-            self._monitor.extend(monitor_payload)
+            self._enqueue_monitor(monitor_payload)
         elif isinstance(monitor_payload, dict):
-            self._monitor.append(monitor_payload)
+            self._enqueue_monitor([monitor_payload])
 
     def _on_worker_report(self, client_id: str, data: Dict[str, Any]) -> None:
         self._ingest_worker_payload(client_id, data, is_final=False)
@@ -903,7 +1016,7 @@ class PerfStationListener:
             self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
             entry = self._collect_monitor_sample(node_name)
             if entry is not None:
-                self._monitor.append(entry)
+                self._enqueue_monitor([entry])
             gevent.sleep(self.monitor_interval)
 
     def _on_test_start(self, environment: Any = None, **kw: Any) -> None:
@@ -911,10 +1024,12 @@ class PerfStationListener:
         self._samples.clear()
         self._monitor.clear()
         self._last_worker_seq.clear()
+        self._worker_dropped_samples.clear()
         self._seen_workers.clear()
         self._drained_workers.clear()
         self._user_timeline.clear()
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
+        self._run_id = uuid.uuid4().hex
         self._item_id = None
         self._ingestion_token = None
         self._stopping = False
@@ -923,6 +1038,7 @@ class PerfStationListener:
         self._flush_timed_out = False
         self._incomplete_worker_drain = False
         self._buffer_overflowed = False
+        self._monitor_overflowed = False
         self._failed_batches = 0
         self._dropped_samples = 0
         self._sent_samples = 0
@@ -940,6 +1056,11 @@ class PerfStationListener:
             logger.exception("Failed to start async test run in PerfStation; sample collection disabled")
             raise
 
+        clients = getattr(self.runner, "clients", None)
+        if isinstance(clients, MutableMapping) and callable(getattr(self.runner, "send_message", None)):
+            for worker_id in list(clients.keys()):
+                self.runner.send_message("perfstation_listener_start", {"run_id": self._run_id}, client_id=str(worker_id))
+
         gevent = _get_gevent()
         self._flush_greenlet = gevent.spawn(self._flush_loop)
         if self.enable_monitoring:
@@ -956,8 +1077,9 @@ class PerfStationListener:
 
         can_drain = self._ack_supported and callable(getattr(self.runner, "send_message", None))
         if can_drain:
+            drain_payload = {"run_id": self._run_id} if self._run_id is not None else {}
             for worker_id in target_workers:
-                self.runner.send_message("perfstation_listener_drain", {}, client_id=worker_id)
+                self.runner.send_message("perfstation_listener_drain", drain_payload, client_id=worker_id)
             deadline = time.monotonic() + self.stop_wait_seconds
             while time.monotonic() < deadline:
                 if target_workers.issubset(self._drained_workers):

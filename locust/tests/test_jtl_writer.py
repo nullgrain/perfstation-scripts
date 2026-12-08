@@ -801,6 +801,103 @@ class TestPerfStationJtlWriter(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 env3.events.test_start.fire(environment=env3)
 
+    def test_worker_stop_updates_state_even_when_worker_state_remains_running(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_runner = FakeWorkerRunner(user_count=3, client_id="worker-a")
+            worker_runner.worker_state = "running"
+            worker_runner.state = "running"
+
+            # Replicate real Locust Runner.stop(): updates .state and .user_count, NOT .worker_state.
+            def real_like_stop():
+                worker_runner.state = "stopped"
+                worker_runner.user_count = 0
+
+            worker_runner.stop = real_like_stop
+            master_runner = FakeMasterRunner(user_count=3)
+            master_runner.clients = {"worker-a": worker_runner}
+            worker_env = FakeEnvironment(worker_runner)
+            master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            def worker_send(msg_type, data=None, client_id=None):
+                del client_id
+                worker_runner.sent_to_master.append((msg_type, data))
+                if msg_type in master_runner._messages:
+                    master_runner._messages[msg_type](
+                        master_env, types.SimpleNamespace(node_id="worker-a", data=data)
+                    )
+
+            master_runner.send_message = master_send
+            worker_runner.send_message = worker_send
+
+            PerfStationJtlWriter(env=worker_env, hostname="worker-a")
+            master_writer = PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                filename="real_state.jtl",
+                stop_wait_seconds=2.0,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            worker_env.events.request.fire(
+                request_type="GET", name="GET /ok", response_time=10.0, response_length=20,
+                response=FakeResponse(200, "OK"), context={}, exception=None,
+            )
+            master_env.events.test_stop.fire(environment=master_env)
+
+            self.assertFalse(master_writer.incomplete_worker_drain)
+            self.assertEqual(master_writer.get_test_status(), PerfStationStatus.PASSED)
+            self.assertEqual(master_writer.written_rows, 1)
+
+    def test_worker_test_start_and_run_id_prevent_cross_run_sample_leakage(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_runner = FakeWorkerRunner(user_count=2, client_id="worker-a")
+            master_runner = FakeMasterRunner(user_count=2)
+            master_runner.clients = {"worker-a": worker_runner}
+            worker_env = FakeEnvironment(worker_runner)
+            master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
+
+            PerfStationJtlWriter(env=worker_env, hostname="worker-a")
+            master_writer = PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                stop_wait_seconds=0.0,
+                flush_size=10,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            worker_env.events.request.fire(
+                request_type="GET", name="GET /run1", response_time=10.0, response_length=20,
+                response=FakeResponse(200, "OK"), context={}, exception=None,
+            )
+            stale_payload = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=stale_payload)
+            master_env.events.test_stop.fire(environment=master_env)
+
+            # Start Run 2: worker receives perfstation_jtl_start + test_start, clearing Run 1 buffer;
+            # stale Run 1 payload arriving late must also be rejected by run_id check.
+            master_env.events.test_start.fire(environment=master_env)
+            worker_env.events.test_start.fire(environment=worker_env)
+            master_env.events.worker_report.fire(client_id="worker-a", data=stale_payload)
+
+            run2_payload = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=run2_payload)
+            self.assertNotIn("perfstation_jtl_samples", run2_payload)
+            master_env.events.test_stop.fire(environment=master_env)
+            self.assertEqual(master_writer.written_rows, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
