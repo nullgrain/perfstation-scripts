@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perfstation-locust"
+version = "0.1.0"
+description = "PerfStation JTL writer and streaming listener integrations for Locust"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "locust>=2.15.0",
+  "requests>=2.28.0",
+]
+
+[tool.setuptools]
+py-modules = ["perfstation_jtl", "perfstation_listener"]
