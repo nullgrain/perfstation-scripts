@@ -24,15 +24,18 @@ import math
 import os
 import socket
 import time
+import uuid
+from collections.abc import MutableMapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, TextIO, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, TextIO, Union
 from urllib.parse import quote
 
 import requests
 
 logger = logging.getLogger("perfstation.locust.jtl")
 
+MAX_TIMESTAMP_MS = 8640000000000000
 PERFSTATION_INT32_MAX = 2147483647
 
 JTL_HEADERS: List[str] = [
@@ -105,6 +108,20 @@ def _coerce_non_negative_int(value: Any) -> Optional[int]:
     if parsed < 0:
         return None
     return min(PERFSTATION_INT32_MAX, parsed)
+
+
+def _coerce_timestamp_ms_value(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    if parsed < 0 or parsed > MAX_TIMESTAMP_MS:
+        return None
+    return parsed
 
 
 def _coerce_timestamp_ms(start_time: Any, response_time: Any) -> int:
@@ -229,6 +246,7 @@ class PerfStationJtlWriter:
         gzip_output: bool = False,
         flush_size: int = 200,
         hostname: Optional[str] = None,
+        overwrite: bool = False,
         stop_wait_seconds: float = 3.0,
         auto_upload: bool = False,
         backend_url: Optional[str] = None,
@@ -262,6 +280,7 @@ class PerfStationJtlWriter:
         self.gzip_output = gzip_output
         self.flush_size = flush_size
         self.hostname = hostname or f"{socket.gethostname()}-{os.getpid()}"
+        self.overwrite = overwrite
         self.stop_wait_seconds = stop_wait_seconds
 
         self.auto_upload = auto_upload
@@ -314,6 +333,7 @@ class PerfStationJtlWriter:
         self._drained_workers: Set[str] = set()
         self._user_timeline = _UserCountTimeline()
         self._run_active: bool = False
+        self.incomplete_worker_drain: bool = False
         self._file: Optional[TextIO] = None
         self._writer: Optional[Any] = None
         self.last_output_path: Optional[Path] = None
@@ -335,6 +355,10 @@ class PerfStationJtlWriter:
                 hook = getattr(events, optional_event, None)
                 if hook is not None:
                     hook.add_listener(self._on_user_count_event)
+            for worker_event in ("worker_connect", "heartbeat_received"):
+                hook = getattr(events, worker_event, None)
+                if hook is not None:
+                    hook.add_listener(self._on_worker_seen)
             if self._ack_supported:
                 self.runner.register_message("perfstation_jtl_flush", self._on_worker_flush)
         else:
@@ -345,8 +369,16 @@ class PerfStationJtlWriter:
     def get_test_status(self) -> str:
         """Return the technical run status code for PerfStation upload."""
         if self.status_callback is not None:
-            return str(self.status_callback(self.env))
-        return PerfStationStatus.NONE
+            status = str(self.status_callback(self.env))
+        else:
+            status = PerfStationStatus.NONE
+        if self.incomplete_worker_drain and status in (PerfStationStatus.PASSED, PerfStationStatus.NONE):
+            logger.error(
+                "PerfStation JTL writer did not receive final flush confirmation from all workers; "
+                "marking technical run status as ERROR"
+            )
+            return PerfStationStatus.ERROR
+        return status
 
     def _current_user_count(self) -> int:
         raw_count = getattr(self.runner, "user_count", 0)
@@ -424,16 +456,19 @@ class PerfStationJtlWriter:
     def _on_user_count_event(self, **_kw: Any) -> None:
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
 
+    def _on_worker_seen(self, client_id: Optional[str] = None, **_kw: Any) -> None:
+        if client_id:
+            self._seen_workers.add(str(client_id))
+
     def _prepare_worker_payload(self) -> Dict[str, Any]:
         if not self._ack_supported and self._in_flight:
             self._in_flight.clear()
             self._in_flight_seq = None
-        if self._buffer:
+        if not self._in_flight:
+            if not self._buffer:
+                return {}
             self._in_flight.extend(self._buffer)
             self._buffer.clear()
-        if not self._in_flight:
-            return {}
-        if self._in_flight_seq is None:
             self._in_flight_seq = self._next_seq
             self._next_seq += 1
         return {
@@ -458,13 +493,57 @@ class PerfStationJtlWriter:
         del environment, msg
         if not callable(getattr(self.runner, "send_message", None)):
             return
-        payload = self._prepare_worker_payload()
-        payload["final"] = True
-        self.runner.send_message("perfstation_jtl_flush", payload)
+        worker_state = getattr(self.runner, "worker_state", None)
+        if worker_state in ("spawning", "running") or self._current_user_count() > 0:
+            stop_fn = getattr(self.runner, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+                wait_deadline = time.monotonic() + min(self.stop_wait_seconds, 5.0)
+                while self._current_user_count() > 0 and time.monotonic() < wait_deadline:
+                    _sleep(0.05)
 
-    def _ingest_worker_payload(self, client_id: str, data: Dict[str, Any], is_final: bool = False) -> None:
+        worker_stopped = (
+            getattr(self.runner, "worker_state", None) not in ("spawning", "running")
+            and self._current_user_count() == 0
+        )
+        if self._in_flight:
+            self.runner.send_message(
+                "perfstation_jtl_flush",
+                {
+                    "perfstation_jtl_samples": list(self._in_flight),
+                    "perfstation_jtl_seq": self._in_flight_seq,
+                    "final": not bool(self._buffer),
+                    "worker_stopped": worker_stopped,
+                },
+            )
+        if self._buffer:
+            batch = list(self._buffer)
+            self._buffer.clear()
+            seq = self._next_seq
+            self._next_seq += 1
+            self.runner.send_message(
+                "perfstation_jtl_flush",
+                {
+                    "perfstation_jtl_samples": batch,
+                    "perfstation_jtl_seq": seq,
+                    "final": True,
+                    "worker_stopped": worker_stopped,
+                },
+            )
+        elif not self._in_flight:
+            self.runner.send_message(
+                "perfstation_jtl_flush",
+                {
+                    "final": True,
+                    "worker_stopped": worker_stopped,
+                },
+            )
+
+    def _ingest_worker_payload(
+        self, client_id: str, data: Dict[str, Any], is_final: bool = False
+    ) -> None:
         self._seen_workers.add(client_id)
-        if is_final:
+        if is_final and bool(data.get("worker_stopped", True)):
             self._drained_workers.add(client_id)
         if not self._run_active:
             if data.get("perfstation_jtl_samples"):
@@ -490,7 +569,7 @@ class PerfStationJtlWriter:
         if not incoming:
             return
         for sample in incoming:
-            sample_ts = _coerce_non_negative_int(sample.get("timeStamp"))
+            sample_ts = _coerce_timestamp_ms_value(sample.get("timeStamp"))
             worker_vu = _coerce_non_negative_int(sample.get("allThreads")) or 0
             resolved_vu = (
                 self._user_timeline.lookup(sample_ts, fallback_vu=worker_vu)
@@ -517,14 +596,17 @@ class PerfStationJtlWriter:
     def _resolve_output_path(self) -> Path:
         if self.filename:
             return self.output_dir / self.filename
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        unique = uuid.uuid4().hex[:8]
         ext = ".jtl.gz" if self.gzip_output else ".jtl"
-        return self.output_dir / f"perfstation_{stamp}{ext}"
+        return self.output_dir / f"perfstation_{stamp}_{os.getpid()}_{unique}{ext}"
 
     def _open_output_file(self, path: Path) -> TextIO:
+        mode = "wt" if self.overwrite else "xt"
         if self.gzip_output:
-            return gzip.open(path, "wt", encoding="utf-8", newline="")
-        return open(path, "w", encoding="utf-8", newline="")
+            return gzip.open(path, mode, encoding="utf-8", newline="")
+        text_mode = "w" if self.overwrite else "x"
+        return open(path, text_mode, encoding="utf-8", newline="")
 
     def _on_test_start(self, environment: Any = None, **kw: Any) -> None:
         del environment, kw
@@ -536,6 +618,7 @@ class PerfStationJtlWriter:
         self._user_timeline.clear()
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
         self.written_rows = 0
+        self.incomplete_worker_drain = False
         self._run_active = True
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -567,7 +650,9 @@ class PerfStationJtlWriter:
 
     def _drain_workers(self) -> None:
         clients = getattr(self.runner, "clients", None)
-        client_ids: Set[str] = set(clients.keys()) if isinstance(clients, dict) else set()
+        client_ids: Set[str] = (
+            {str(cid) for cid in clients.keys()} if isinstance(clients, MutableMapping) else set()
+        )
         target_workers = client_ids | self._seen_workers
         if not target_workers:
             return
@@ -583,6 +668,7 @@ class PerfStationJtlWriter:
                 _sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             missing = target_workers - self._drained_workers
             if missing:
+                self.incomplete_worker_drain = True
                 logger.warning(
                     "PerfStation JTL writer timed out waiting for final flush from %d worker(s)",
                     len(missing),

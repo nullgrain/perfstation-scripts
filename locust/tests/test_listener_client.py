@@ -110,11 +110,16 @@ class FakeMasterRunner:
 class FakeWorkerRunner:
     def __init__(self, user_count=1, cpu=42.0, mem=512.0, client_id="worker-1"):
         self.user_count = user_count
+        self.worker_state = "running" if user_count > 0 else "stopped"
         self.current_cpu_usage = cpu
         self.current_memory_usage = mem
         self.client_id = client_id
         self._messages = {}
         self.sent_to_master = []
+
+    def stop(self):
+        self.user_count = 0
+        self.worker_state = "stopped"
 
     def register_message(self, msg_type, handler):
         self._messages[msg_type] = handler
@@ -730,6 +735,380 @@ class TestPerfStationListener(unittest.TestCase):
         self.assertEqual(len(posted_batches), 1)
         self.assertEqual(posted_batches[0]["samples"][0]["allThreads"], 20)
         self.assertEqual(posted_batches[0]["samples"][0]["hostname"], "worker-1")
+
+    def test_distributed_vu_timeline_multi_phase_with_real_epoch_timestamps(self):
+        worker_runner = FakeWorkerRunner(user_count=5, client_id="worker-1")
+        master_runner = FakeMasterRunner(user_count=10)
+        worker_env = FakeEnvironment(worker_runner)
+        master_env = FakeEnvironment(master_runner)
+
+        posted_batches = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "88888888-8888-8888-8888-888888888888", "ingestionToken": "ing-mp"},
+                )
+            if url.endswith("/api/v1/test-run/log-samples"):
+                posted_batches.append(json)
+                return _make_http_response(201)
+            if url.endswith("/stop-async"):
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            PerfStationListener(
+                env=worker_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                hostname="worker-1",
+            )
+            listener = PerfStationListener(
+                env=master_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="master-tok",
+                enable_monitoring=False,
+                stop_wait_seconds=0.0,
+            )
+
+            t1, t2, t3, t_stop = 1770001445.123, 1770001455.123, 1770001465.123, 1770001475.123
+            with mock.patch("perfstation_listener.time.time", return_value=t1):
+                listener._start_run()
+                listener._user_timeline.record(int(round(t1 * 1000)), 10)
+                worker_env.events.request.fire(
+                    request_type="GET", name="p1", response_time=10.0, response_length=20,
+                    response=FakeResponse(200, "OK"), context={}, exception=None, start_time=t1,
+                )
+
+            master_runner.user_count = 30
+            with mock.patch("perfstation_listener.time.time", return_value=t2):
+                master_env.events.worker_report.fire(client_id="worker-1", data={})
+                worker_env.events.request.fire(
+                    request_type="GET", name="p2", response_time=10.0, response_length=20,
+                    response=FakeResponse(200, "OK"), context={}, exception=None, start_time=t2,
+                )
+
+            master_runner.user_count = 5
+            with mock.patch("perfstation_listener.time.time", return_value=t3):
+                master_env.events.worker_report.fire(client_id="worker-1", data={})
+                worker_env.events.request.fire(
+                    request_type="GET", name="p3", response_time=10.0, response_length=20,
+                    response=FakeResponse(200, "OK"), context={}, exception=None, start_time=t3,
+                )
+
+            master_runner.user_count = 0
+            report = {}
+            worker_env.events.report_to_master.fire(client_id="worker-1", data=report)
+            with mock.patch("perfstation_listener.time.time", return_value=t_stop):
+                master_env.events.worker_report.fire(client_id="worker-1", data=report)
+            listener._drain_pending_batches(force=True)
+            listener._stop_run()
+
+        samples = [s for batch in posted_batches for s in batch["samples"]]
+        self.assertEqual([(s["label"], s["allThreads"]) for s in samples], [("p1", 10), ("p2", 30), ("p3", 5)])
+
+    def test_immutable_in_flight_batch_does_not_lose_new_samples_on_delayed_ack(self):
+        worker_runner = FakeWorkerRunner(user_count=4, client_id="worker-1")
+        master_runner = FakeMasterRunner(user_count=12)
+        worker_env = FakeEnvironment(worker_runner)
+        master_env = FakeEnvironment(master_runner)
+
+        posted = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "99999999-9999-9999-9999-999999999999", "ingestionToken": "ing-ack"},
+                )
+            if url.endswith("/api/v1/test-run/log-samples"):
+                posted.extend(json["samples"])
+                return _make_http_response(201)
+            if url.endswith("/stop-async"):
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            PerfStationListener(
+                env=worker_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                hostname="worker-1",
+                enable_monitoring=False,
+            )
+            listener = PerfStationListener(
+                env=master_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="master-tok",
+                enable_monitoring=False,
+                stop_wait_seconds=0.0,
+            )
+            listener._start_run()
+
+            for lbl in ("A", "B"):
+                worker_env.events.request.fire(
+                    request_type="GET", name=lbl, response_time=5.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            attempt1 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-1", data=attempt1)
+            self.assertEqual([s["label"] for s in attempt1["perfstation_samples"]], ["A", "B"])
+
+            for lbl in ("C", "D"):
+                worker_env.events.request.fire(
+                    request_type="GET", name=lbl, response_time=5.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            attempt2 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-1", data=attempt2)
+            self.assertEqual(attempt2["perfstation_seq"], attempt1["perfstation_seq"])
+            self.assertEqual([s["label"] for s in attempt2["perfstation_samples"]], ["A", "B"])
+
+            master_env.events.worker_report.fire(client_id="worker-1", data=attempt1)
+            master_env.events.worker_report.fire(client_id="worker-1", data=attempt2)
+            ack_msg = types.SimpleNamespace(data=master_runner.sent_to_clients[0][1])
+            worker_runner._messages["perfstation_listener_ack"](worker_env, ack_msg)
+
+            attempt3 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-1", data=attempt3)
+            self.assertGreater(attempt3["perfstation_seq"], attempt1["perfstation_seq"])
+            self.assertEqual([s["label"] for s in attempt3["perfstation_samples"]], ["C", "D"])
+            master_env.events.worker_report.fire(client_id="worker-1", data=attempt3)
+            listener._drain_pending_batches(force=True)
+            listener._stop_run()
+
+        self.assertEqual([s["label"] for s in posted], ["A", "B", "C", "D"])
+
+    def test_start_async_failure_disables_sample_collection(self):
+        env = FakeEnvironment(FakeLocalRunner(user_count=2))
+        session_mock = mock.Mock()
+        session_mock.post.return_value = _make_http_response(500, text="Backend down")
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            listener = PerfStationListener(
+                env=env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="tok",
+                enable_monitoring=False,
+            )
+            with self.assertRaises(RuntimeError):
+                env.events.test_start.fire(environment=env)
+
+            for i in range(5):
+                env.events.request.fire(
+                    request_type="GET", name=f"GET /{i}", response_time=10.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            self.assertEqual(listener._samples, [])
+            env.events.test_stop.fire(environment=env)
+            session_mock.close.assert_called()
+
+    def test_max_buffer_size_applies_backpressure_and_marks_error(self):
+        env = FakeEnvironment(FakeLocalRunner(user_count=2))
+        stop_statuses = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "ingestionToken": "ing-bp"},
+                )
+            if url.endswith("/api/v1/test-run/log-samples"):
+                return _make_http_response(201)
+            if url.endswith("/stop-async"):
+                stop_statuses.append(json["status"])
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            listener = PerfStationListener(
+                env=env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="tok",
+                enable_monitoring=False,
+                max_buffer_size=3,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+            listener._start_run()
+            for i in range(5):
+                env.events.request.fire(
+                    request_type="GET", name=f"GET /{i}", response_time=10.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            self.assertEqual(len(listener._samples), 3)
+            self.assertEqual(listener.dropped_samples, 2)
+            self.assertTrue(listener.has_delivery_errors)
+            listener._drain_pending_batches(force=True)
+            listener._stop_run()
+
+        self.assertEqual(stop_statuses, [PerfStationStatus.ERROR])
+
+    def test_mutable_mapping_clients_and_incomplete_drain_marks_error(self):
+        from collections.abc import MutableMapping
+
+        class FakeWorkerNodes(MutableMapping):
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getitem__(self, key):
+                return self._inner[key]
+
+            def __setitem__(self, key, value):
+                self._inner[key] = value
+
+            def __delitem__(self, key):
+                del self._inner[key]
+
+            def __iter__(self):
+                return iter(self._inner)
+
+            def __len__(self):
+                return len(self._inner)
+
+        master_runner = FakeMasterRunner(user_count=5)
+        master_runner.clients = FakeWorkerNodes({"silent-worker": object()})
+        master_env = FakeEnvironment(master_runner)
+        stop_statuses = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "ingestionToken": "ing-mm"},
+                )
+            if url.endswith("/stop-async"):
+                stop_statuses.append(json["status"])
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            listener = PerfStationListener(
+                env=master_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="master-tok",
+                enable_monitoring=False,
+                stop_wait_seconds=0.05,
+                flush_interval=0.02,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+            master_env.events.test_start.fire(environment=master_env)
+            master_env.events.test_stop.fire(environment=master_env)
+
+        self.assertTrue(listener.has_delivery_errors)
+        self.assertEqual(stop_statuses, [PerfStationStatus.ERROR])
+
+    def test_drain_stops_still_running_worker_in_headless_quit_mode(self):
+        worker_runner = FakeWorkerRunner(user_count=3, cpu=20.0, mem=200.0, client_id="worker-1")
+        worker_runner.worker_state = "running"
+
+        def stop_worker():
+            worker_runner.worker_state = "stopped"
+            worker_runner.user_count = 0
+
+        worker_runner.stop = mock.Mock(side_effect=stop_worker)
+        master_runner = FakeMasterRunner(user_count=3)
+        master_runner.clients = {"worker-1": worker_runner}
+        worker_env = FakeEnvironment(worker_runner)
+        master_env = FakeEnvironment(master_runner)
+
+        def master_send(msg_type, data=None, client_id=None):
+            master_runner.sent_to_clients.append((msg_type, data, client_id))
+            if msg_type in worker_runner._messages:
+                worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+        def worker_send(msg_type, data=None, client_id=None):
+            del client_id
+            worker_runner.sent_to_master.append((msg_type, data))
+            if msg_type in master_runner._messages:
+                master_runner._messages[msg_type](
+                    master_env, types.SimpleNamespace(node_id="worker-1", data=data)
+                )
+
+        master_runner.send_message = master_send
+        worker_runner.send_message = worker_send
+
+        posted_batches = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "cccccccc-cccc-cccc-cccc-cccccccccccc", "ingestionToken": "ing-quit"},
+                )
+            if url.endswith("/api/v1/test-run/log-samples"):
+                posted_batches.append(json)
+                return _make_http_response(201)
+            if url.endswith("/stop-async"):
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            PerfStationListener(
+                env=worker_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                hostname="worker-1",
+                enable_monitoring=False,
+            )
+            PerfStationListener(
+                env=master_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="master-tok",
+                enable_monitoring=False,
+                stop_wait_seconds=2.0,
+                flush_interval=0.02,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            worker_env.events.request.fire(
+                request_type="GET", name="GET /late-before-quit", response_time=10.0, response_length=30,
+                response=FakeResponse(200, "OK"), context={}, exception=None,
+            )
+            master_env.events.test_stop.fire(environment=master_env)
+
+        worker_runner.stop.assert_called_once()
+        self.assertEqual(len(posted_batches), 1)
+        self.assertEqual(posted_batches[0]["samples"][0]["label"], "GET /late-before-quit")
 
 
 if __name__ == "__main__":

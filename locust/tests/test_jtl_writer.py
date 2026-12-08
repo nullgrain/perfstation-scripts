@@ -75,9 +75,14 @@ class FakeMasterRunner:
 class FakeWorkerRunner:
     def __init__(self, user_count=1, client_id="worker-1"):
         self.user_count = user_count
+        self.worker_state = "running" if user_count > 0 else "stopped"
         self.client_id = client_id
         self._messages = {}
         self.sent_to_master = []
+
+    def stop(self):
+        self.user_count = 0
+        self.worker_state = "stopped"
 
     def register_message(self, msg_type, handler):
         self._messages[msg_type] = handler
@@ -607,6 +612,194 @@ class TestPerfStationJtlWriter(unittest.TestCase):
                 data={"perfstation_jtl_samples": [{"timeStamp": "1770001445000", "elapsed": "5", "label": "late", "success": "true", "allThreads": "1"}]},
             )
             self.assertEqual(master_writer._buffer, [])
+
+    def test_distributed_vu_timeline_multi_phase_with_real_epoch_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_runner = FakeWorkerRunner(user_count=5, client_id="worker-a")
+            master_runner = FakeMasterRunner(user_count=10)
+            worker_env = FakeEnvironment(worker_runner)
+            master_env = FakeEnvironment(master_runner)
+
+            PerfStationJtlWriter(env=worker_env, hostname="worker-a")
+            PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                filename="multi_phase.jtl",
+                stop_wait_seconds=0.0,
+                flush_size=1,
+            )
+
+            t1, t2, t3, t_stop = 1770001445.123, 1770001455.123, 1770001465.123, 1770001475.123
+            with mock.patch("perfstation_jtl.time.time", return_value=t1):
+                master_env.events.test_start.fire(environment=master_env)
+                worker_env.events.request.fire(
+                    request_type="GET",
+                    name="GET /phase1",
+                    response_time=10.0,
+                    response_length=50,
+                    response=FakeResponse(200, "OK"),
+                    context={},
+                    exception=None,
+                    start_time=t1,
+                )
+
+            master_runner.user_count = 30
+            with mock.patch("perfstation_jtl.time.time", return_value=t2):
+                master_env.events.worker_report.fire(client_id="worker-a", data={})
+                worker_env.events.request.fire(
+                    request_type="GET",
+                    name="GET /phase2",
+                    response_time=10.0,
+                    response_length=50,
+                    response=FakeResponse(200, "OK"),
+                    context={},
+                    exception=None,
+                    start_time=t2,
+                )
+
+            master_runner.user_count = 5
+            with mock.patch("perfstation_jtl.time.time", return_value=t3):
+                master_env.events.worker_report.fire(client_id="worker-a", data={})
+                worker_env.events.request.fire(
+                    request_type="GET",
+                    name="GET /phase3",
+                    response_time=10.0,
+                    response_length=50,
+                    response=FakeResponse(200, "OK"),
+                    context={},
+                    exception=None,
+                    start_time=t3,
+                )
+
+            master_runner.user_count = 0
+            report_payload = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=report_payload)
+            with mock.patch("perfstation_jtl.time.time", return_value=t_stop):
+                master_env.events.worker_report.fire(client_id="worker-a", data=report_payload)
+            master_env.events.test_stop.fire(environment=master_env)
+
+            with open(Path(tmpdir) / "multi_phase.jtl", "r", encoding="utf-8", newline="") as fp:
+                rows = list(csv.DictReader(fp))
+            self.assertEqual(
+                [(r["label"], r["allThreads"]) for r in rows],
+                [("GET /phase1", "10"), ("GET /phase2", "30"), ("GET /phase3", "5")],
+            )
+
+    def test_immutable_in_flight_batch_does_not_lose_new_samples_on_delayed_ack(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_runner = FakeWorkerRunner(user_count=4, client_id="worker-a")
+            master_runner = FakeMasterRunner(user_count=12)
+            worker_env = FakeEnvironment(worker_runner)
+            master_env = FakeEnvironment(master_runner)
+
+            PerfStationJtlWriter(env=worker_env, hostname="worker-a")
+            master_writer = PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                filename="immutable_ack.jtl",
+                stop_wait_seconds=0.0,
+                flush_size=10,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            for lbl in ("A", "B"):
+                worker_env.events.request.fire(
+                    request_type="GET", name=lbl, response_time=5.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            attempt1 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=attempt1)
+            self.assertEqual([s["label"] for s in attempt1["perfstation_jtl_samples"]], ["A", "B"])
+
+            for lbl in ("C", "D"):
+                worker_env.events.request.fire(
+                    request_type="GET", name=lbl, response_time=5.0, response_length=10,
+                    response=FakeResponse(200, "OK"), context={}, exception=None,
+                )
+            attempt2 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=attempt2)
+            self.assertEqual(attempt2["perfstation_jtl_seq"], attempt1["perfstation_jtl_seq"])
+            self.assertEqual([s["label"] for s in attempt2["perfstation_jtl_samples"]], ["A", "B"])
+
+            master_env.events.worker_report.fire(client_id="worker-a", data=attempt1)
+            master_env.events.worker_report.fire(client_id="worker-a", data=attempt2)
+            ack_msg = types.SimpleNamespace(data=master_runner.sent_to_clients[0][1])
+            worker_runner._messages["perfstation_jtl_ack"](worker_env, ack_msg)
+
+            attempt3 = {}
+            worker_env.events.report_to_master.fire(client_id="worker-a", data=attempt3)
+            self.assertGreater(attempt3["perfstation_jtl_seq"], attempt1["perfstation_jtl_seq"])
+            self.assertEqual([s["label"] for s in attempt3["perfstation_jtl_samples"]], ["C", "D"])
+            master_env.events.worker_report.fire(client_id="worker-a", data=attempt3)
+            master_env.events.test_stop.fire(environment=master_env)
+
+            with open(Path(tmpdir) / "immutable_ack.jtl", "r", encoding="utf-8", newline="") as fp:
+                labels = [r["label"] for r in csv.DictReader(fp)]
+            self.assertEqual(labels, ["A", "B", "C", "D"])
+            self.assertEqual(master_writer.written_rows, 4)
+
+    def test_mutable_mapping_clients_and_incomplete_drain_marks_error_status(self):
+        from collections.abc import MutableMapping
+
+        class FakeWorkerNodes(MutableMapping):
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getitem__(self, key):
+                return self._inner[key]
+
+            def __setitem__(self, key, value):
+                self._inner[key] = value
+
+            def __delitem__(self, key):
+                del self._inner[key]
+
+            def __iter__(self):
+                return iter(self._inner)
+
+            def __len__(self):
+                return len(self._inner)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            master_runner = FakeMasterRunner(user_count=5)
+            master_runner.clients = FakeWorkerNodes({"silent-worker": object()})
+            master_env = FakeEnvironment(master_runner)
+            writer = PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                filename="incomplete.jtl",
+                stop_wait_seconds=0.05,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            master_env.events.test_stop.fire(environment=master_env)
+
+            self.assertTrue(writer.incomplete_worker_drain)
+            self.assertEqual(writer.get_test_status(), PerfStationStatus.ERROR)
+
+    def test_unique_default_filenames_and_refuse_overwrite_by_default(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env1 = FakeEnvironment(FakeLocalRunner(user_count=1))
+            env2 = FakeEnvironment(FakeLocalRunner(user_count=1))
+            w1 = PerfStationJtlWriter(env=env1, output_dir=tmpdir)
+            w2 = PerfStationJtlWriter(env=env2, output_dir=tmpdir)
+
+            fixed_now = mock.Mock(strftime=mock.Mock(return_value="20261208_210000_123456"))
+            with mock.patch("perfstation_jtl.datetime") as mock_dt:
+                mock_dt.now.return_value = fixed_now
+                env1.events.test_start.fire(environment=env1)
+                env2.events.test_start.fire(environment=env2)
+            env1.events.test_stop.fire(environment=env1)
+            env2.events.test_stop.fire(environment=env2)
+            self.assertNotEqual(w1.last_output_path, w2.last_output_path)
+
+            env3 = FakeEnvironment(FakeLocalRunner(user_count=1))
+            PerfStationJtlWriter(env=env3, output_dir=tmpdir, filename="fixed.jtl")
+            env3.events.test_start.fire(environment=env3)
+            env3.events.test_stop.fire(environment=env3)
+            with self.assertRaises(FileExistsError):
+                env3.events.test_start.fire(environment=env3)
 
 
 if __name__ == "__main__":

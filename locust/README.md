@@ -22,7 +22,7 @@ pip install ./locust
 Or directly from GitHub:
 
 ```bash
-pip install "git+https://github.com/ludeknovy/perfstation-scripts.git#subdirectory=locust"
+pip install "git+https://github.com/nullgrain/perfstation-scripts.git#subdirectory=locust"
 ```
 
 ---
