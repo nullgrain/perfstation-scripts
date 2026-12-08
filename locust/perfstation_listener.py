@@ -363,6 +363,7 @@ class PerfStationListener:
         self._last_worker_seq: Dict[str, int] = {}
         self._worker_dropped_samples: Dict[str, int] = {}
         self._seen_workers: Set[str] = set()
+        self._announced_workers: Set[str] = set()
         self._drained_workers: Set[str] = set()
         self._user_timeline = _UserCountTimeline()
         self._run_id: Optional[str] = None
@@ -374,6 +375,7 @@ class PerfStationListener:
         self._collection_enabled: bool = True
         self._flush_timed_out: bool = False
         self._incomplete_worker_drain: bool = False
+        self._run_id_mismatch: bool = False
         self._buffer_overflowed: bool = False
         self._monitor_overflowed: bool = False
         self._failed_batches: int = 0
@@ -427,6 +429,7 @@ class PerfStationListener:
             or self._flush_timed_out
             or self._incomplete_worker_drain
             or self._buffer_overflowed
+            or self._run_id_mismatch
         )
 
     def get_test_status(self) -> str:
@@ -585,9 +588,24 @@ class PerfStationListener:
     def _on_user_count_event(self, **_kw: Any) -> None:
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
 
+    def _announce_worker_run_id(self, client_id: str, force: bool = False) -> None:
+        if not self._collection_enabled or self._run_closed or self._stopping or self._run_id is None:
+            return
+        if not force and client_id in self._announced_workers:
+            return
+        if callable(getattr(self.runner, "send_message", None)):
+            self.runner.send_message(
+                "perfstation_listener_start",
+                {"run_id": self._run_id},
+                client_id=client_id,
+            )
+            self._announced_workers.add(client_id)
+
     def _on_worker_seen(self, client_id: Optional[str] = None, **_kw: Any) -> None:
         if client_id:
-            self._seen_workers.add(str(client_id))
+            cid = str(client_id)
+            self._seen_workers.add(cid)
+            self._announce_worker_run_id(cid)
 
     def _enqueue_monitor(self, entries: List[Dict[str, Any]]) -> None:
         if not entries:
@@ -754,15 +772,35 @@ class PerfStationListener:
 
     def _ingest_worker_payload(self, client_id: str, data: Dict[str, Any], is_final: bool = False) -> None:
         self._seen_workers.add(client_id)
+        incoming_samples = data.get("perfstation_samples")
         incoming_run_id = data.get("perfstation_run_id")
-        if incoming_run_id is not None and self._run_id is not None and incoming_run_id != self._run_id:
-            logger.warning(
-                "PerfStation listener ignored stale payload from worker %s (run_id=%s != active=%s)",
-                client_id,
-                incoming_run_id,
-                self._run_id,
-            )
+
+        if self._run_id is not None and (
+            (incoming_run_id is not None and incoming_run_id != self._run_id)
+            or (incoming_samples and incoming_run_id != self._run_id)
+        ):
+            if incoming_samples:
+                self._run_id_mismatch = True
+                self._dropped_samples += len(incoming_samples)
+                logger.error(
+                    "PerfStation listener rejected %d samples from worker %s due to run_id mismatch "
+                    "(got=%r, active=%r)",
+                    len(incoming_samples),
+                    client_id,
+                    incoming_run_id,
+                    self._run_id,
+                )
+            else:
+                logger.warning(
+                    "PerfStation listener ignored stale payload from worker %s (run_id=%r != active=%r)",
+                    client_id,
+                    incoming_run_id,
+                    self._run_id,
+                )
+            self._announce_worker_run_id(client_id, force=True)
             return
+
+        self._announce_worker_run_id(client_id)
 
         worker_dropped = _coerce_non_negative_int(data.get("perfstation_dropped_samples"))
         if worker_dropped:
@@ -1026,6 +1064,7 @@ class PerfStationListener:
         self._last_worker_seq.clear()
         self._worker_dropped_samples.clear()
         self._seen_workers.clear()
+        self._announced_workers.clear()
         self._drained_workers.clear()
         self._user_timeline.clear()
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
@@ -1037,6 +1076,7 @@ class PerfStationListener:
         self._collection_enabled = True
         self._flush_timed_out = False
         self._incomplete_worker_drain = False
+        self._run_id_mismatch = False
         self._buffer_overflowed = False
         self._monitor_overflowed = False
         self._failed_batches = 0
@@ -1057,9 +1097,9 @@ class PerfStationListener:
             raise
 
         clients = getattr(self.runner, "clients", None)
-        if isinstance(clients, MutableMapping) and callable(getattr(self.runner, "send_message", None)):
+        if isinstance(clients, MutableMapping):
             for worker_id in list(clients.keys()):
-                self.runner.send_message("perfstation_listener_start", {"run_id": self._run_id}, client_id=str(worker_id))
+                self._announce_worker_run_id(str(worker_id), force=True)
 
         gevent = _get_gevent()
         self._flush_greenlet = gevent.spawn(self._flush_loop)

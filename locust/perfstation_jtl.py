@@ -340,12 +340,14 @@ class PerfStationJtlWriter:
         self._next_seq: int = 1
         self._last_worker_seq: Dict[str, int] = {}
         self._seen_workers: Set[str] = set()
+        self._announced_workers: Set[str] = set()
         self._drained_workers: Set[str] = set()
         self._user_timeline = _UserCountTimeline()
         self._run_active: bool = False
         self._run_id: Optional[str] = None
         self._active_run_id: Optional[str] = None
         self.incomplete_worker_drain: bool = False
+        self._run_id_mismatch: bool = False
         self._file: Optional[TextIO] = None
         self._writer: Optional[Any] = None
         self.last_output_path: Optional[Path] = None
@@ -386,10 +388,14 @@ class PerfStationJtlWriter:
             status = str(self.status_callback(self.env))
         else:
             status = PerfStationStatus.NONE
-        if self.incomplete_worker_drain and status in (PerfStationStatus.PASSED, PerfStationStatus.NONE):
+        if (
+            self.incomplete_worker_drain or self._run_id_mismatch
+        ) and status in (PerfStationStatus.PASSED, PerfStationStatus.NONE):
             logger.error(
-                "PerfStation JTL writer did not receive final flush confirmation from all workers; "
-                "marking technical run status as ERROR"
+                "PerfStation JTL writer encountered worker delivery errors "
+                "(incompleteDrain=%s, runIdMismatch=%s); marking technical run status as ERROR",
+                self.incomplete_worker_drain,
+                self._run_id_mismatch,
             )
             return PerfStationStatus.ERROR
         return status
@@ -470,9 +476,24 @@ class PerfStationJtlWriter:
     def _on_user_count_event(self, **_kw: Any) -> None:
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
 
+    def _announce_worker_run_id(self, client_id: str, force: bool = False) -> None:
+        if not self._run_active or self._run_id is None:
+            return
+        if not force and client_id in self._announced_workers:
+            return
+        if callable(getattr(self.runner, "send_message", None)):
+            self.runner.send_message(
+                "perfstation_jtl_start",
+                {"run_id": self._run_id},
+                client_id=client_id,
+            )
+            self._announced_workers.add(client_id)
+
     def _on_worker_seen(self, client_id: Optional[str] = None, **_kw: Any) -> None:
         if client_id:
-            self._seen_workers.add(str(client_id))
+            cid = str(client_id)
+            self._seen_workers.add(cid)
+            self._announce_worker_run_id(cid)
 
     def _reset_worker_state(self, run_id: Optional[str] = None) -> None:
         self._buffer.clear()
@@ -601,22 +622,41 @@ class PerfStationJtlWriter:
         self, client_id: str, data: Dict[str, Any], is_final: bool = False
     ) -> None:
         self._seen_workers.add(client_id)
+        incoming_samples = data.get("perfstation_jtl_samples")
         incoming_run_id = data.get("perfstation_jtl_run_id")
-        if incoming_run_id is not None and self._run_id is not None and incoming_run_id != self._run_id:
-            logger.warning(
-                "PerfStation JTL writer ignored stale payload from worker %s (run_id=%s != active=%s)",
-                client_id,
-                incoming_run_id,
-                self._run_id,
-            )
+
+        if self._run_id is not None and (
+            (incoming_run_id is not None and incoming_run_id != self._run_id)
+            or (incoming_samples and incoming_run_id != self._run_id)
+        ):
+            if incoming_samples:
+                self._run_id_mismatch = True
+                logger.error(
+                    "PerfStation JTL writer rejected %d samples from worker %s due to run_id mismatch "
+                    "(got=%r, active=%r)",
+                    len(incoming_samples),
+                    client_id,
+                    incoming_run_id,
+                    self._run_id,
+                )
+            else:
+                logger.warning(
+                    "PerfStation JTL writer ignored stale payload from worker %s (run_id=%r != active=%r)",
+                    client_id,
+                    incoming_run_id,
+                    self._run_id,
+                )
+            self._announce_worker_run_id(client_id, force=True)
             return
+
+        self._announce_worker_run_id(client_id)
         if is_final and bool(data.get("worker_stopped", True)):
             self._drained_workers.add(client_id)
         if not self._run_active:
-            if data.get("perfstation_jtl_samples"):
+            if incoming_samples:
                 logger.warning(
                     "PerfStation JTL writer ignored %d late samples from worker %s after test stop",
-                    len(data["perfstation_jtl_samples"]),
+                    len(incoming_samples),
                     client_id,
                 )
             return
@@ -635,10 +675,9 @@ class PerfStationJtlWriter:
                 return
             self._last_worker_seq[client_id] = seq
 
-        incoming = data.get("perfstation_jtl_samples")
-        if not incoming:
+        if not incoming_samples:
             return
-        for sample in incoming:
+        for sample in incoming_samples:
             sample_ts = _coerce_timestamp_ms_value(sample.get("timeStamp"))
             worker_vu = _coerce_non_negative_int(sample.get("allThreads")) or 0
             resolved_vu = (
@@ -647,7 +686,7 @@ class PerfStationJtlWriter:
                 else (self._current_user_count() or worker_vu)
             )
             sample["allThreads"] = str(resolved_vu)
-        self._buffer.extend(incoming)
+        self._buffer.extend(incoming_samples)
         if len(self._buffer) >= self.flush_size:
             self._flush()
 
@@ -684,18 +723,20 @@ class PerfStationJtlWriter:
         self._buffer.clear()
         self._last_worker_seq.clear()
         self._seen_workers.clear()
+        self._announced_workers.clear()
         self._drained_workers.clear()
         self._user_timeline.clear()
         self._user_timeline.record(int(round(time.time() * 1000.0)), self._current_user_count())
         self.written_rows = 0
         self.incomplete_worker_drain = False
+        self._run_id_mismatch = False
         self._run_id = uuid.uuid4().hex
         self._run_active = True
 
         clients = getattr(self.runner, "clients", None)
-        if isinstance(clients, MutableMapping) and callable(getattr(self.runner, "send_message", None)):
+        if isinstance(clients, MutableMapping):
             for worker_id in list(clients.keys()):
-                self.runner.send_message("perfstation_jtl_start", {"run_id": self._run_id}, client_id=str(worker_id))
+                self._announce_worker_run_id(str(worker_id), force=True)
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         path = self._resolve_output_path()

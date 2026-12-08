@@ -51,6 +51,8 @@ class FakeEvents:
         self.test_stop = FakeEventHook()
         self.report_to_master = FakeEventHook()
         self.worker_report = FakeEventHook()
+        self.worker_connect = FakeEventHook()
+        self.heartbeat_received = FakeEventHook()
 
 
 class FakeLocalRunner:
@@ -259,8 +261,18 @@ class TestPerfStationJtlWriter(unittest.TestCase):
 
     def test_distributed_master_worker_stamps_global_all_threads_and_preserves_hostname(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            worker_env = FakeEnvironment(FakeWorkerRunner(user_count=5))
-            master_env = FakeEnvironment(FakeMasterRunner(user_count=25))
+            worker_runner = FakeWorkerRunner(user_count=5, client_id="worker-a")
+            master_runner = FakeMasterRunner(user_count=25)
+            master_runner.clients = {"worker-a": worker_runner}
+            worker_env = FakeEnvironment(worker_runner)
+            master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
 
             PerfStationJtlWriter(env=worker_env, hostname="worker-node-a")
             master_writer = PerfStationJtlWriter(
@@ -463,8 +475,16 @@ class TestPerfStationJtlWriter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             worker_runner = FakeWorkerRunner(user_count=5, client_id="worker-a")
             master_runner = FakeMasterRunner(user_count=20)
+            master_runner.clients = {"worker-a": worker_runner}
             worker_env = FakeEnvironment(worker_runner)
             master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
 
             PerfStationJtlWriter(env=worker_env, hostname="worker-a")
             PerfStationJtlWriter(
@@ -506,8 +526,16 @@ class TestPerfStationJtlWriter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             worker_runner = FakeWorkerRunner(user_count=4, client_id="worker-a")
             master_runner = FakeMasterRunner(user_count=12)
+            master_runner.clients = {"worker-a": worker_runner}
             worker_env = FakeEnvironment(worker_runner)
             master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type == "perfstation_jtl_start" and msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
 
             PerfStationJtlWriter(env=worker_env, hostname="worker-a")
             master_writer = PerfStationJtlWriter(
@@ -541,6 +569,7 @@ class TestPerfStationJtlWriter(unittest.TestCase):
             self.assertEqual(len(second_attempt["perfstation_jtl_samples"]), 1)
 
             # Master receives both (e.g. lost ACK) -> deduplicates and sends ACK.
+            master_runner.sent_to_clients.clear()
             master_env.events.worker_report.fire(client_id="worker-a", data=first_attempt)
             master_env.events.worker_report.fire(client_id="worker-a", data=second_attempt)
             self.assertEqual(master_runner.sent_to_clients[0][0], "perfstation_jtl_ack")
@@ -617,8 +646,16 @@ class TestPerfStationJtlWriter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             worker_runner = FakeWorkerRunner(user_count=5, client_id="worker-a")
             master_runner = FakeMasterRunner(user_count=10)
+            master_runner.clients = {"worker-a": worker_runner}
             worker_env = FakeEnvironment(worker_runner)
             master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
 
             PerfStationJtlWriter(env=worker_env, hostname="worker-a")
             PerfStationJtlWriter(
@@ -689,8 +726,16 @@ class TestPerfStationJtlWriter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             worker_runner = FakeWorkerRunner(user_count=4, client_id="worker-a")
             master_runner = FakeMasterRunner(user_count=12)
+            master_runner.clients = {"worker-a": worker_runner}
             worker_env = FakeEnvironment(worker_runner)
             master_env = FakeEnvironment(master_runner)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if msg_type == "perfstation_jtl_start" and msg_type in worker_runner._messages:
+                    worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
 
             PerfStationJtlWriter(env=worker_env, hostname="worker-a")
             master_writer = PerfStationJtlWriter(
@@ -721,6 +766,7 @@ class TestPerfStationJtlWriter(unittest.TestCase):
             self.assertEqual(attempt2["perfstation_jtl_seq"], attempt1["perfstation_jtl_seq"])
             self.assertEqual([s["label"] for s in attempt2["perfstation_jtl_samples"]], ["A", "B"])
 
+            master_runner.sent_to_clients.clear()
             master_env.events.worker_report.fire(client_id="worker-a", data=attempt1)
             master_env.events.worker_report.fire(client_id="worker-a", data=attempt2)
             ack_msg = types.SimpleNamespace(data=master_runner.sent_to_clients[0][1])
@@ -897,6 +943,56 @@ class TestPerfStationJtlWriter(unittest.TestCase):
             self.assertNotIn("perfstation_jtl_samples", run2_payload)
             master_env.events.test_stop.fire(environment=master_env)
             self.assertEqual(master_writer.written_rows, 0)
+            self.assertTrue(master_writer._run_id_mismatch)
+            self.assertEqual(master_writer.get_test_status(), PerfStationStatus.ERROR)
+
+    def test_late_joining_worker_receives_run_id_and_missing_run_id_marks_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            master_runner = FakeMasterRunner(user_count=5)
+            master_env = FakeEnvironment(master_runner)
+            late_worker = FakeWorkerRunner(user_count=5, client_id="late-worker")
+            late_env = FakeEnvironment(late_worker)
+
+            def master_send(msg_type, data=None, client_id=None):
+                master_runner.sent_to_clients.append((msg_type, data, client_id))
+                if client_id == "late-worker" and msg_type in late_worker._messages:
+                    late_worker._messages[msg_type](late_env, types.SimpleNamespace(data=data))
+
+            master_runner.send_message = master_send
+
+            PerfStationJtlWriter(env=late_env, hostname="late-worker")
+            master_writer = PerfStationJtlWriter(
+                env=master_env,
+                output_dir=tmpdir,
+                filename="late_join.jtl",
+                stop_wait_seconds=0.0,
+                flush_size=1,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            # Worker joins mid-run.
+            master_runner.clients["late-worker"] = late_worker
+            master_env.events.worker_connect.fire(client_id="late-worker")
+
+            late_env.events.request.fire(
+                request_type="GET", name="GET /late-join", response_time=10.0, response_length=20,
+                response=FakeResponse(200, "OK"), context={}, exception=None,
+            )
+            payload = {}
+            late_env.events.report_to_master.fire(client_id="late-worker", data=payload)
+            master_env.events.worker_report.fire(client_id="late-worker", data=payload)
+            self.assertEqual(master_writer.written_rows, 1)
+            self.assertEqual(master_writer.get_test_status(), PerfStationStatus.PASSED)
+
+            # Payload without run_id must be rejected and mark ERROR.
+            master_env.events.worker_report.fire(
+                client_id="late-worker",
+                data={"perfstation_jtl_samples": [{"timeStamp": "1770001445000", "elapsed": "5", "label": "no-id", "success": "true", "allThreads": "1"}]},
+            )
+            master_env.events.test_stop.fire(environment=master_env)
+            self.assertEqual(master_writer.written_rows, 1)
+            self.assertEqual(master_writer.get_test_status(), PerfStationStatus.ERROR)
 
 
 if __name__ == "__main__":

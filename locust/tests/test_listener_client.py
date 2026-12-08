@@ -82,6 +82,8 @@ class FakeEvents:
         self.test_stop = FakeEventHook()
         self.report_to_master = FakeEventHook()
         self.worker_report = FakeEventHook()
+        self.worker_connect = FakeEventHook()
+        self.heartbeat_received = FakeEventHook()
 
 
 class FakeLocalRunner:
@@ -433,8 +435,9 @@ class TestPerfStationListener(unittest.TestCase):
         self.assertEqual(log_calls, 1)
 
     def test_distributed_worker_does_not_need_token_and_master_stamps_all_threads(self):
+        worker_runner = FakeWorkerRunner(user_count=3, cpu=55.5, mem=700.0, client_id="worker-1")
         with mock.patch.dict(os.environ, {}, clear=True):
-            worker_env = FakeEnvironment(FakeWorkerRunner(user_count=3, cpu=55.5, mem=700.0))
+            worker_env = FakeEnvironment(worker_runner)
             PerfStationListener(
                 env=worker_env,
                 project_name="p",
@@ -444,7 +447,16 @@ class TestPerfStationListener(unittest.TestCase):
                 hostname="worker-1",
             )
 
-        master_env = FakeEnvironment(FakeMasterRunner(user_count=30))
+        master_runner = FakeMasterRunner(user_count=30)
+        master_runner.clients = {"worker-1": worker_runner}
+        master_env = FakeEnvironment(master_runner)
+
+        def master_send(msg_type, data=None, client_id=None):
+            master_runner.sent_to_clients.append((msg_type, data, client_id))
+            if msg_type in worker_runner._messages:
+                worker_runner._messages[msg_type](worker_env, types.SimpleNamespace(data=data))
+
+        master_runner.send_message = master_send
         posted_batches = []
 
         def fake_post(url, json=None, headers=None, timeout=None):
@@ -1353,6 +1365,87 @@ class TestPerfStationListener(unittest.TestCase):
         listener._enqueue_monitor(entries)
         self.assertEqual(len(listener._monitor), 3)
         self.assertEqual([m["cpu"] for m in listener._monitor], [3.0, 4.0, 5.0])
+
+    def test_late_joining_worker_receives_run_id_and_missing_run_id_marks_error(self):
+        master_runner = FakeMasterRunner(user_count=5)
+        master_env = FakeEnvironment(master_runner)
+        late_worker = FakeWorkerRunner(user_count=5, client_id="late-worker")
+        late_env = FakeEnvironment(late_worker)
+
+        def master_send(msg_type, data=None, client_id=None):
+            master_runner.sent_to_clients.append((msg_type, data, client_id))
+            if client_id == "late-worker" and msg_type in late_worker._messages:
+                late_worker._messages[msg_type](late_env, types.SimpleNamespace(data=data))
+
+        master_runner.send_message = master_send
+        posted_samples = []
+        stop_statuses = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            if url.endswith("/items/start-async"):
+                return _make_http_response(
+                    201,
+                    {"itemId": "12121212-1212-1212-1212-121212121212", "ingestionToken": "ing-late"},
+                )
+            if url.endswith("/api/v1/test-run/log-samples"):
+                posted_samples.extend(json["samples"])
+                return _make_http_response(201)
+            if url.endswith("/stop-async"):
+                stop_statuses.append(json["status"])
+                return _make_http_response(200)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        session_mock = mock.Mock()
+        session_mock.post.side_effect = fake_post
+
+        with mock.patch("perfstation_listener.requests.Session", return_value=session_mock):
+            PerfStationListener(
+                env=late_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                hostname="late-worker",
+                enable_monitoring=False,
+            )
+            listener = PerfStationListener(
+                env=master_env,
+                project_name="p",
+                scenario_name="s",
+                environment="staging",
+                backend_url="https://perfstation.example.com",
+                api_token="master-tok",
+                enable_monitoring=False,
+                stop_wait_seconds=0.0,
+                flush_interval=0.02,
+                status_callback=lambda _env: PerfStationStatus.PASSED,
+            )
+
+            master_env.events.test_start.fire(environment=master_env)
+            master_runner.clients["late-worker"] = late_worker
+            master_env.events.worker_connect.fire(client_id="late-worker")
+
+            late_env.events.request.fire(
+                request_type="GET", name="GET /late-join", response_time=10.0, response_length=20,
+                response=FakeResponse(200, "OK"), context={}, exception=None,
+            )
+            payload = {}
+            late_env.events.report_to_master.fire(client_id="late-worker", data=payload)
+            master_env.events.worker_report.fire(client_id="late-worker", data=payload)
+            listener._drain_pending_batches(force=True)
+            self.assertEqual([s["label"] for s in posted_samples], ["GET /late-join"])
+            self.assertFalse(listener.has_delivery_errors)
+
+            # Sample payload without run_id must be rejected and mark delivery error.
+            master_env.events.worker_report.fire(
+                client_id="late-worker",
+                data={"perfstation_samples": [{"timestamp": 1770001445000, "elapsed": 5, "label": "no-id", "success": True, "allThreads": 1}]},
+            )
+            master_env.events.test_stop.fire(environment=master_env)
+
+        self.assertTrue(listener.has_delivery_errors)
+        self.assertEqual(listener.dropped_samples, 1)
+        self.assertEqual(stop_statuses, [PerfStationStatus.ERROR])
 
 
 if __name__ == "__main__":
