@@ -113,8 +113,8 @@ aiolocust locustfile.py --users 50 --duration 60
 | `PERFSTATION_RESOURCES_LINK` | `listener`, upload | Optional link to related resources |
 | `PERFSTATION_HOSTNAME` | both | Generator hostname override (defaults to `socket.gethostname()`) |
 | `PERFSTATION_SOURCE_SYSTEM` | `listener`, upload | Optional CI producer namespace; set it together with `PERFSTATION_SOURCE_RUN_ID` |
-| `PERFSTATION_SOURCE_RUN_ID` | `listener`, upload | Optional upstream execution ID; set it together with `PERFSTATION_SOURCE_SYSTEM` |
-| `PERFSTATION_IDEMPOTENCY_KEY` | `listener`, upload | Optional `Idempotency-Key` header value |
+| `PERFSTATION_SOURCE_RUN_ID` | `listener`, upload | Optional upstream execution ID; set it together with `PERFSTATION_SOURCE_SYSTEM`. In `listener` mode it must be new for each test execution, so include the attempt number of a retried CI job |
+| `PERFSTATION_IDEMPOTENCY_KEY` | `listener`, upload | Optional `Idempotency-Key` header value; in `listener` mode use a new value for each test execution |
 | `PERFSTATION_BATCH_SIZE` | `listener` | Max samples per listener request (`1..500`, default `500`) |
 | `PERFSTATION_FLUSH_INTERVAL_S` | `listener` | Max seconds between batch flushes (default `1.0`) |
 | `PERFSTATION_ENABLE_HOST_MONITOR` | `listener` | Set `1`/`true` on Linux to include host CPU/RAM in `monitor` batches |
@@ -125,10 +125,15 @@ The load test always runs to its end, but `aiolocust` then exits with code `1` (
 
 | Problem | Result |
 | --- | --- |
-| The output file cannot be opened, or `start-async` fails | The test runs without PerfStation results. |
+| The output file cannot be opened, or `start-async` fails or returns a run that already exists | The test runs without PerfStation results. |
 | A write to the JTL file fails | The file is incomplete and the adapter does not upload it. |
 | The upload fails | The JTL file stays on disk, so you can publish it with `perfstation publish`. |
 | The listener does not accept a batch | The adapter does not send the batch again, because a retry can duplicate samples. PerfStation gets the run as `incomplete`. |
+| `stop-async` fails after three retries | The run stays in progress in PerfStation. |
+
+Redirects are errors, so set the final `https://` URLs of the backend and the listener.
+
+In `listener` mode, PerfStation gets the test execution as `incomplete` when the exit code is not `0`, and as not provided in all other cases: aiolocust does not tell an interrupted test from a finished one.
 
 ## How aiolocust data maps to PerfStation
 
@@ -140,13 +145,15 @@ The load test always runs to its end, but `aiolocust` then exits with code `1` (
 | `elapsed` | `round((span.end_time - span.start_time) / 1_000_000)` | Required integer ms |
 | `label` | `span.name` | Required; pass `name="..."` on requests with dynamic URLs |
 | `success` | `span.status.status_code != StatusCode.ERROR` | Required boolean |
-| `allThreads` | `runner.current_user_count` | Required observed active VUs |
+| `allThreads` | `len(runner.running_users)` | Required observed active VUs; users that crashed or finished are not included |
 | `responseCode` | `span.attributes["http.status"]` | Optional; omitted when absent |
 | `URL` / `sutHostname` | `span.attributes["http.url"]` | Optional; listener extracts hostname |
 | `Hostname` / `hostname` | `socket.gethostname()` or `hostname` arg | Optional generator identity |
 | `failureMessage` | Span exception event or `status.description` | Present only when `success` is `false` |
 
 Optional metrics that `aiolocust` does not attach to individual spans (`bytes`, `sentBytes`, `Latency`, `Connect`, `grpThreads`, `responseMessage`) are **omitted** rather than zero-filled so PerfStation records them as `NULL` / unavailable.
+
+Requests that aiolocust cancels when it stops its event loops after the test are not exported.
 
 ## Recommendations for accurate analysis
 

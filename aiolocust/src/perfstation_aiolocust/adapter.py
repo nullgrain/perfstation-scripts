@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from perfstation_aiolocust.jtl_writer import JtlUploadConfig, JtlWriterSink, upload_jtl_to_perfstation
-from perfstation_aiolocust.listener_client import STATUS_COMPLETED, STATUS_INCOMPLETE, PerfStationListenerSink
+from perfstation_aiolocust.listener_client import STATUS_INCOMPLETE, STATUS_NONE, PerfStationListenerSink
 from perfstation_aiolocust.span_processor import PerfStationSpanProcessor
 
 logger = logging.getLogger(__name__)
@@ -128,7 +128,8 @@ def enable_jtl_export(
 def _derive_run_status(runner: Any) -> str:
     if getattr(runner, "exit_code", None):
         return STATUS_INCOMPLETE
-    return STATUS_COMPLETED
+    # aiolocust does not tell an interrupted run (Ctrl-C, SIGTERM) from a finished one.
+    return STATUS_NONE
 
 
 def enable_listener_streaming(

@@ -6,14 +6,13 @@ import queue
 import socket
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from perfstation_aiolocust.http_client import PerfStationRequestError, post
 from perfstation_aiolocust.sample import PerfStationSample
 
 logger = logging.getLogger(__name__)
@@ -26,6 +25,8 @@ SAFE_LISTENER_PAYLOAD_BYTES = 2_500_000  # Listener limit is 3,048,576 bytes
 STATUS_COMPLETED = "0"
 STATUS_INCOMPLETE = "1"
 STATUS_NONE = "10"
+
+STOP_RETRY_DELAYS_S = (1.0, 3.0, 5.0)
 
 _STOP_SENTINEL = object()
 
@@ -158,7 +159,6 @@ class PerfStationListenerSink:
 
         self.item_id: str | None = None
         self.ingestion_token: str | None = None
-        self.replayed: bool = False
 
         self._queue: queue.SimpleQueue[PerfStationSample | object] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
@@ -190,23 +190,10 @@ class PerfStationListenerSink:
         *,
         token: str,
         extra_headers: dict[str, str] | None = None,
-    ) -> tuple[int, str]:
+    ) -> str:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "x-access-token": token,
-        }
-        if extra_headers:
-            headers.update(extra_headers)
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
-                return resp.status, resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Request to {url} failed: {exc.reason}") from exc
+        headers = {"Content-Type": "application/json", "x-access-token": token, **(extra_headers or {})}
+        return post(url, data, headers, self.request_timeout_s)
 
     def start_run(self) -> None:
         with self._lock:
@@ -228,9 +215,15 @@ class PerfStationListenerSink:
                 body["sourceRunId"] = self.source_run_id
 
             extra_headers = {"Idempotency-Key": self.idempotency_key} if self.idempotency_key else None
-            _, raw = self._post_json(url, body, token=self.api_token, extra_headers=extra_headers)
+            raw = self._post_json(url, body, token=self.api_token, extra_headers=extra_headers)
             data = json.loads(raw)
             item_id = data.get("itemId")
+            if data.get("replayed"):
+                # The run belongs to an earlier execution. More samples would mix two tests in one report.
+                raise RuntimeError(
+                    f"PerfStation already has a run with this source run ID or idempotency key (itemId={item_id}); "
+                    "use a new value for each test execution"
+                )
             ingestion_token = data.get("ingestionToken")
             if not item_id or not ingestion_token:
                 raise RuntimeError(
@@ -239,7 +232,6 @@ class PerfStationListenerSink:
 
             self.item_id = str(item_id)
             self.ingestion_token = str(ingestion_token)
-            self.replayed = bool(data.get("replayed", False))
 
             if self.enable_host_monitor and self._monitor_collector is None:
                 _, self._prev_cpu = collect_linux_host_sample(self.hostname or "localhost", None)
@@ -291,7 +283,9 @@ class PerfStationListenerSink:
         index = 0
         while index < len(batch):
             chunk = batch[index : index + self.batch_size]
+            # Remove the host metrics before the request: as the samples, they are never sent twice.
             monitors = self._pending_monitors[:MAX_LISTENER_BATCH_MONITORS]
+            del self._pending_monitors[: len(monitors)]
             payload = self._build_payload(chunk, monitors)
             encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
@@ -302,21 +296,14 @@ class PerfStationListenerSink:
                 encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
             try:
-                req = urllib.request.Request(
+                post(
                     listener_endpoint,
-                    data=encoded,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-access-token": self.ingestion_token,
-                    },
-                    method="POST",
+                    encoded,
+                    {"Content-Type": "application/json", "x-access-token": self.ingestion_token},
+                    self.request_timeout_s,
                 )
-                with urllib.request.urlopen(req, timeout=self.request_timeout_s):
-                    pass
                 self.samples_sent += len(chunk)
                 self.batches_sent += 1
-                if monitors:
-                    del self._pending_monitors[: len(monitors)]
             except Exception as exc:
                 # Do NOT blindly retry: listener writes are non-idempotent and
                 # retrying after an uncertain response can duplicate committed rows.
@@ -425,4 +412,17 @@ class PerfStationListenerSink:
                 f"{self.backend_url}/api/v1/projects/{project_q}"
                 f"/scenarios/{scenario_q}/items/{self.item_id}/stop-async"
             )
-            self._post_json(url, {"status": status}, token=self.api_token)
+            self._post_stop(url, status)
+
+    def _post_stop(self, url: str, status: str) -> None:
+        """Retry temporary errors: without stop-async the run stays in progress. The endpoint is idempotent."""
+        for delay in (*STOP_RETRY_DELAYS_S, None):
+            try:
+                self._post_json(url, {"status": status}, token=self.api_token)
+                return
+            except PerfStationRequestError as exc:
+                is_temporary = exc.status is None or exc.status == 429 or exc.status >= 500
+                if delay is None or not is_temporary:
+                    raise
+                logger.warning("stop-async failed, next attempt in %.0f s: %s", delay, exc)
+                time.sleep(delay)

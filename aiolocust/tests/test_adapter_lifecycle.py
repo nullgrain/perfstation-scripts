@@ -76,7 +76,8 @@ class FakeTracerProvider:
 
 @dataclass
 class FakeRunner:
-    current_user_count: int = 0
+    running_users: Any = ()
+    running: bool = True
     exit_code: int | None = None
 
 
@@ -84,7 +85,7 @@ class AdapterLifecycleTests(unittest.TestCase):
     def test_enable_jtl_export_lifecycle_captures_active_vus_and_flushes(self) -> None:
         events = FakeEventsModule()
         provider = FakeTracerProvider()
-        runner = FakeRunner(current_user_count=0)
+        runner = FakeRunner()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "lifecycle.jtl.gz"
@@ -101,7 +102,7 @@ class AdapterLifecycleTests(unittest.TestCase):
                 await events.startup.fire(runner)
                 self.assertEqual(len(provider.processors), 1)
 
-                runner.current_user_count = 25
+                runner.running_users = range(25)
                 provider.emit(
                     FakeSpan(
                         name="GET /api/items",
@@ -110,7 +111,7 @@ class AdapterLifecycleTests(unittest.TestCase):
                         attributes={"http.status": 200, "http.url": "http://10.0.0.5/api/items"},
                     )
                 )
-                runner.current_user_count = 50
+                runner.running_users = range(50)
                 provider.emit(
                     FakeSpan(
                         name="POST /api/items",
@@ -136,7 +137,7 @@ class AdapterLifecycleTests(unittest.TestCase):
     def test_enable_from_env_jtl_mode(self) -> None:
         events = FakeEventsModule()
         provider = FakeTracerProvider()
-        runner = FakeRunner(current_user_count=10)
+        runner = FakeRunner(running_users=range(10))
         with tempfile.TemporaryDirectory() as tmpdir:
             jtl_path = Path(tmpdir) / "env.jtl"
             with patch.dict(

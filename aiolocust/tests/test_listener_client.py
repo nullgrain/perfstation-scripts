@@ -156,7 +156,6 @@ class ListenerClientTests(unittest.TestCase):
                             {
                                 "itemId": "00000000-0000-4000-8000-000000000099",
                                 "ingestionToken": "jwt-99",
-                                "replayed": True,
                             }
                         ).encode("utf-8")
                     )
@@ -188,7 +187,6 @@ class ListenerClientTests(unittest.TestCase):
                 flush_interval_s=0.05,
             )
             sink.start_run()
-            self.assertTrue(sink.replayed)
             sink.enqueue(
                 PerfStationSample(
                     timestamp=1_770_001_445_000,

@@ -2,25 +2,24 @@ from __future__ import annotations
 
 import csv
 import gzip
-import io
 import json
 import logging
-import os
 import queue
 import threading
-import urllib.error
-import urllib.request
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, IO
+from typing import IO, Any
 from urllib.parse import quote
 
+from perfstation_aiolocust.http_client import PerfStationRequestError, post
 from perfstation_aiolocust.sample import JTL_HEADERS, PerfStationSample
 
 logger = logging.getLogger(__name__)
 
 _STOP_SENTINEL = object()
+_CHUNK_BYTES = 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -75,10 +74,13 @@ class JtlWriterSink:
             if self._started:
                 return
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            # A response with invalid UTF-8 gives lone surrogates in the failure message.
+            # Escape them: a strict encoder would stop the export.
+            text_options = {"encoding": "utf-8", "errors": "backslashreplace", "newline": ""}
             if self.output_path.suffix == ".gz":
-                self._file = gzip.open(self.output_path, mode="wt", encoding="utf-8", newline="")
+                self._file = gzip.open(self.output_path, mode="wt", **text_options)
             else:
-                self._file = open(self.output_path, mode="w", encoding="utf-8", newline="")
+                self._file = open(self.output_path, mode="w", **text_options)
             writer = csv.writer(self._file, lineterminator="\n")
             writer.writerow(JTL_HEADERS)
             self._file.flush()
@@ -115,12 +117,19 @@ class JtlWriterSink:
             self.write_error = exc
             logger.exception("Error while writing JTL output to %s", self.output_path)
         finally:
-            if self._file is not None:
-                try:
-                    self._file.flush()
-                finally:
-                    self._file.close()
-                    self._file = None
+            self._close_file()
+
+    def _close_file(self) -> None:
+        file, self._file = self._file, None
+        if file is None:
+            return
+        try:
+            # close() writes the buffered rows and the gzip trailer, so it can fail as a write can.
+            file.close()
+        except Exception as exc:
+            if self.write_error is None:
+                self.write_error = exc
+                logger.exception("Error while closing JTL output %s", self.output_path)
 
     def close(self, timeout: float = 30.0) -> None:
         with self._lock:
@@ -136,42 +145,61 @@ class JtlWriterSink:
                 logger.error("Timed out waiting for JTL writer thread to flush %s", self.output_path)
 
 
-def _encode_multipart_form_data(
+def _open_unpacked(path: Path) -> IO[bytes]:
+    return gzip.open(path, mode="rb") if path.suffix == ".gz" else open(path, mode="rb")
+
+
+def _read_chunks(path: Path) -> Iterator[bytes]:
+    with _open_unpacked(path) as f:
+        while chunk := f.read(_CHUNK_BYTES):
+            yield chunk
+
+
+def _multipart_form_data(
     fields: list[tuple[str, str]],
-    files: list[tuple[str, str, str, bytes]],
-) -> tuple[bytes, str]:
+    files: list[tuple[str, str, Path]],
+) -> tuple[Iterator[bytes], int, str]:
+    """Return the body, its length and its content type.
+
+    The body is read from disk in chunks, because the JTL of a long run can be larger than the memory.
+    """
     boundary = f"----perfstation-{uuid.uuid4().hex}"
-    buf = io.BytesIO()
-    for name, value in fields:
-        buf.write(f"--{boundary}\r\n".encode("ascii"))
-        buf.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
-        buf.write(value.encode("utf-8"))
-        buf.write(b"\r\n")
-    for field_name, filename, content_type, data in files:
-        buf.write(f"--{boundary}\r\n".encode("ascii"))
-        buf.write(
-            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
-        )
-        buf.write(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
-        buf.write(data)
-        buf.write(b"\r\n")
-    buf.write(f"--{boundary}--\r\n".encode("ascii"))
-    return buf.getvalue(), f"multipart/form-data; boundary={boundary}"
+    parts: list[bytes | Path] = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8")
+        for name, value in fields
+    ]
+    for field_name, filename, path in files:
+        parts += [
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            "Content-Type: text/csv\r\n\r\n".encode("utf-8"),
+            path,
+            b"\r\n",
+        ]
+    parts.append(f"--{boundary}--\r\n".encode("ascii"))
+
+    length = sum(
+        len(part) if isinstance(part, bytes) else sum(len(chunk) for chunk in _read_chunks(part)) for part in parts
+    )
+
+    def body() -> Iterator[bytes]:
+        for part in parts:
+            if isinstance(part, bytes):
+                yield part
+            else:
+                yield from _read_chunks(part)
+
+    return body(), length, f"multipart/form-data; boundary={boundary}"
 
 
-def _read_jtl_bytes(jtl_path: Path) -> tuple[str, bytes]:
-    if jtl_path.suffix == ".gz":
-        with gzip.open(jtl_path, mode="rb") as f:
-            data = f.read()
-        upload_name = jtl_path.stem if jtl_path.stem.endswith((".jtl", ".csv")) else f"{jtl_path.stem}.jtl"
-        return upload_name, data
-    return jtl_path.name, jtl_path.read_bytes()
+def _upload_name(path: Path) -> str:
+    if path.suffix != ".gz":
+        return path.name
+    return path.stem if path.stem.endswith((".jtl", ".csv")) else f"{path.stem}.jtl"
 
 
 def upload_jtl_to_perfstation(jtl_path: str | Path, config: JtlUploadConfig) -> dict[str, Any]:
     """Upload a plain or gzipped JTL CSV file to PerfStation's report import endpoint."""
     path = Path(jtl_path)
-    filename, kpi_bytes = _read_jtl_bytes(path)
 
     fields: list[tuple[str, str]] = [
         ("environment", config.environment),
@@ -189,15 +217,13 @@ def upload_jtl_to_perfstation(jtl_path: str | Path, config: JtlUploadConfig) -> 
         fields.append(("sourceSystem", config.source_system))
         fields.append(("sourceRunId", config.source_run_id))
 
-    files: list[tuple[str, str, str, bytes]] = [
-        ("kpi", filename, "text/csv", kpi_bytes),
-    ]
+    files: list[tuple[str, str, Path]] = [("kpi", _upload_name(path), path)]
     if config.monitoring_path is not None:
         mon_path = Path(config.monitoring_path)
         if mon_path.is_file():
-            files.append(("monitoring", mon_path.name, "text/csv", mon_path.read_bytes()))
+            files.append(("monitoring", mon_path.name, mon_path))
 
-    body, content_type = _encode_multipart_form_data(fields, files)
+    body, content_length, content_type = _multipart_form_data(fields, files)
     base_url = config.backend_url.rstrip("/")
     project = quote(config.project, safe="")
     scenario = quote(config.scenario, safe="")
@@ -205,18 +231,20 @@ def upload_jtl_to_perfstation(jtl_path: str | Path, config: JtlUploadConfig) -> 
 
     headers = {
         "Content-Type": content_type,
+        "Content-Length": str(content_length),
         "x-access-token": config.api_token,
     }
     if config.idempotency_key:
         headers["Idempotency-Key"] = config.idempotency_key
 
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=config.timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"PerfStation JTL upload failed ({exc.code}): {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"PerfStation JTL upload failed: {exc.reason}") from exc
+        raw = post(url, body, headers, config.timeout_s)
+    except PerfStationRequestError as exc:
+        raise PerfStationRequestError(f"PerfStation JTL upload failed: {exc}", exc.status) from exc
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        result = None
+    if not isinstance(result, dict) or not result.get("itemId"):
+        raise PerfStationRequestError(f"PerfStation JTL upload did not return an itemId (response={raw[:300]!r})")
+    return result
