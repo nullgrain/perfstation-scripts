@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perfstation-aiolocust"
+version = "0.1.0"
+description = "PerfStation adapter for aiolocust (JTL CSV/gzip export and live Listener streaming)"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0",
+]
+
+[project.optional-dependencies]
+aiolocust = [
+    "aiolocust",
+]
+
+[project.urls]
+Homepage = "https://github.com/nullgrain/perfstation-scripts"
+Repository = "https://github.com/nullgrain/perfstation-scripts"
+
+[tool.setuptools.packages.find]
+where = ["src"]
