@@ -211,7 +211,7 @@ class DeliveryFailureTests(unittest.TestCase):
         sink.close()
         self.assertTrue(sink.is_incomplete)
 
-    def test_invalid_utf8_in_a_response_does_not_stop_the_export(self) -> None:
+    def test_invalid_utf8_in_an_error_message_does_not_stop_the_export(self) -> None:
         for name in ("results.jtl", "results.jtl.gz"):
             sink = JtlWriterSink(self.tmp / name)
             sink.start()

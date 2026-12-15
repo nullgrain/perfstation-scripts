@@ -74,8 +74,8 @@ class JtlWriterSink:
             if self._started:
                 return
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            # A response with invalid UTF-8 gives lone surrogates in the failure message.
-            # Escape them: a strict encoder would stop the export.
+            # aiohttp keeps invalid UTF-8 in headers and reasons as lone surrogates. A locustfile can put
+            # such text in an error message. Escape it: a strict encoder would stop the export.
             text_options = {"encoding": "utf-8", "errors": "backslashreplace", "newline": ""}
             if self.output_path.suffix == ".gz":
                 self._file = gzip.open(self.output_path, mode="wt", **text_options)
