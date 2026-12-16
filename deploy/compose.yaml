@@ -1,0 +1,102 @@
+name: perfstation
+
+x-backend-image: &backend-image
+  image: ghcr.io/nullgrain/perfstation-backend:0.1.0-beta.4
+
+x-database-env: &database-env
+  DB_HOST: db
+  DB_USER: perfstation_app
+  DB_PASS: ${PERFSTATION_APP_DB_PASSWORD:?Set PERFSTATION_APP_DB_PASSWORD in .env}
+  INGESTION_JWT_TOKEN: ${INGESTION_JWT_TOKEN:?Set INGESTION_JWT_TOKEN in .env}
+
+services:
+  fe:
+    image: ghcr.io/nullgrain/perfstation-frontend:0.1.0-beta.4
+    command: ["nginx", "-c", "/etc/nginx/nginx-https.conf", "-g", "daemon off;"]
+    ports:
+      - target: 443
+        published: "${PERFSTATION_HTTPS_PORT:-443}"
+        host_ip: "${PERFSTATION_HTTPS_BIND:-0.0.0.0}"
+    volumes:
+      - type: bind
+        source: ${PERFSTATION_TLS_DIR:-./local/tls}
+        target: /etc/perfstation/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      be:
+        condition: service_started
+      listener:
+        condition: service_started
+    networks:
+      default:
+        ipv4_address: ${PERFSTATION_PROXY_NETWORK:-172.30.252}.2
+    restart: unless-stopped
+
+  be:
+    <<: *backend-image
+    environment:
+      <<: *database-env
+      ACCEPT_EULA: ${ACCEPT_EULA:?Set ACCEPT_EULA=true in .env after reviewing https://perfstation.com/eula}
+      JWT_TOKEN: ${JWT_TOKEN:?Set JWT_TOKEN in .env}
+      JWT_TOKEN_LOGIN: ${JWT_TOKEN_LOGIN:?Set JWT_TOKEN_LOGIN in .env}
+      PERFSTATION_SETUP_TOKEN: ${PERFSTATION_SETUP_TOKEN:-}
+      FE_URL: ${FE_URL:?Set FE_URL to the public HTTPS URL in .env}
+      PERFSTATION_TRUST_PROXY: ${PERFSTATION_PROXY_NETWORK:-172.30.252}.2
+    volumes:
+      - uploads:/workspace/uploads
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  listener:
+    image: ghcr.io/nullgrain/perfstation-listener:0.1.0-beta.4
+    environment: *database-env
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  migration:
+    <<: *backend-image
+    # Root is necessary only here: the API runs as the user node, but volumes of earlier versions belong to root.
+    user: "0:0"
+    command: ["sh", "-ec", "chown -R node:node uploads; npm run migrate up; npm run db:app-role"]
+    environment:
+      APP_DB_USER: perfstation_app
+      APP_DB_PASS: ${PERFSTATION_APP_DB_PASSWORD:?Set PERFSTATION_APP_DB_PASSWORD in .env}
+      DATABASE_URL: postgres://postgres@db:5432/perfstation
+      PGPASSWORD: ${PERFSTATION_DB_PASSWORD:?Set PERFSTATION_DB_PASSWORD in .env}
+    volumes:
+      - uploads:/workspace/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: timescale/timescaledb:2.31.0-pg18-oss
+    environment:
+      POSTGRES_DB: perfstation
+      POSTGRES_PASSWORD: ${PERFSTATION_DB_PASSWORD:?Set PERFSTATION_DB_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "perfstation"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${PERFSTATION_PROXY_NETWORK:-172.30.252}.0/24
+          # Dynamic allocations cannot take Nginx's trusted address (.2).
+          ip_range: ${PERFSTATION_PROXY_NETWORK:-172.30.252}.128/25
+
+volumes:
+  database:
+  uploads:
