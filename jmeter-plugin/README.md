@@ -110,12 +110,22 @@ for 60 seconds. If not all samples are stored for certain, the plugin:
 When all samples are stored, the plugin does not set the test execution, because it does not know if
 the test was successful.
 
-**When somebody stops the JMeter process** (Ctrl+C, or a pipeline that is cancelled), the plugin has
-10 seconds. It sends the samples that are left for at most 5 seconds, and then ends the test run as
-`incomplete`, also when somebody set `failed` before. It counts the samples that the test creates in
-this time as not stored. If the test already completed and PerfStation stored all samples, the
-plugin does not set `incomplete`. If the process ends immediately (for example `kill -9`), the test
-run stays in progress in PerfStation.
+**When somebody stops the JMeter process** (Ctrl+C, or a pipeline that is cancelled), the plugin
+stops the test: the threads complete their current requests and start no new ones. The plugin then
+sends the samples that are left and ends the test run in the usual way. This takes at most 10
+seconds. The console shows that the test was stopped before its end, but the test run does not.
+
+The plugin ends the test run as `incomplete`, also when somebody set `failed` before, if the threads
+do not stop in 4 seconds (for example because of a slow request or a long timer), if PerfStation did
+not store all samples, or if the test is distributed. JMeter can then create some more samples. They
+are not in the test run and not in the numbers.
+
+After Ctrl+C, JMeter closes the JTL file immediately. Thus the test run can have some samples that
+the JTL file does not have. To prevent this, stop the test with `shutdown.sh` from the `bin`
+directory of JMeter.
+
+If the process ends immediately (for example `kill -9`), the test run stays in progress in
+PerfStation.
 
 ## Build
 

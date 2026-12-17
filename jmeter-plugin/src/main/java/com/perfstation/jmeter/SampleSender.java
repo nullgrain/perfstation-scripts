@@ -41,6 +41,8 @@ final class SampleSender {
     private int inFlight;
     private long notStorable;
     private long notBuffered;
+    /** The test threads can create samples until the JVM ends. These samples are not a part of the test run. */
+    private long afterStop;
 
     /** The pause before the next batch. Not zero when the last result is unknown. Only the sender thread uses it. */
     private long unknownPauseMs;
@@ -64,10 +66,14 @@ final class SampleSender {
 
     /** Does not wait for the network. A null sample is a result that PerfStation cannot store. */
     synchronized void add(Sample sample) {
+        if (deadline != null) {
+            afterStop++;
+            return;
+        }
         received++;
         if (sample == null) {
             logSometimes(++notStorable, "they have no label or a time that is not valid");
-        } else if (stopped || deadline != null) {
+        } else if (stopped) {
             logSometimes(++notBuffered, "the transfer stopped");
         } else if (!buffer.offer(sample)) {
             logSometimes(++notBuffered, "the buffer is full");
@@ -96,6 +102,9 @@ final class SampleSender {
         }
         synchronized (this) {
             stopped = true;
+            if (afterStop > 0) {
+                log.info("Samples that JMeter created after the stop, and that are not in the test run: {}", afterStop);
+            }
             // Do not leave the thread in a pause: the caller closes the HTTP client now.
             thread.interrupt();
             // A batch can be on its way now. Without an answer, its result is unknown.
@@ -104,8 +113,8 @@ final class SampleSender {
     }
 
     /**
-     * For the end of the JVM, when the test threads possibly still run. New samples are not sent, because the buffer
-     * would not become empty. The transfer ends after the given time, also when the listener still stores samples.
+     * For the end of the JVM, when the test threads possibly still run. New samples are not sent and not counted, because
+     * the buffer would not become empty. The transfer ends after the given time, also when the listener still stores samples.
      */
     void limitTime(long limitMs) {
         deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limitMs);
