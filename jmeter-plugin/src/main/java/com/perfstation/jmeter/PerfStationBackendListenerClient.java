@@ -172,8 +172,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 markIncomplete(report);
             }
             log.info("The test run ended. {}", report);
-            tellUser("PerfStation: " + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". "
-                    + api.runUrl());
+            tellUser("PerfStation: " + (interrupted ? "the test was stopped before its end. " : "")
+                    + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl());
         } catch (IOException e) {
             log.error("The plugin cannot end the test run", e);
             tellUser("PerfStation: the test run possibly stays in progress, because the request to end it failed. "

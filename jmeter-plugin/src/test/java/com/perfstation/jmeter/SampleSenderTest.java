@@ -197,8 +197,8 @@ class SampleSenderTest {
         load.join();
         assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3_000);
         assertEquals(server.stored.size(), report.stored);
-        assertEquals(0, report.unknown);
-        assertTrue(report.notStored() > 0);
+        // The samples after the stop are not missing samples of the test run.
+        assertTrue(report.isComplete(), report.toString());
     }
 
     @Test

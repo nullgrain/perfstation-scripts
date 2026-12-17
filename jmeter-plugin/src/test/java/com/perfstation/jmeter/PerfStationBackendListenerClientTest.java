@@ -162,6 +162,20 @@ class PerfStationBackendListenerClientTest {
     }
 
     @Test
+    void doesNotReportSamplesAfterTheStopAsMissing() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.finishOnShutdown();
+        sendSample("GET /later");
+
+        assertEquals(Collections.singletonList("GET /health"), server.stored);
+        assertEquals(0, server.requests(ITEM).size());
+        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+        assertTrue(log.toString().contains("PerfStation: the test was stopped before its end. "
+                + "1 samples: 1 stored, 0 not stored, 0 unknown."), log.toString());
+    }
+
+    @Test
     void endsTheRunBeforeTheNoteWhenTheJvmStops() throws Exception {
         server.batchStatuses.add(500);
         client.setupTest(context);
