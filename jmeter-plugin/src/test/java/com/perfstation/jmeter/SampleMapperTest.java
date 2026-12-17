@@ -109,11 +109,14 @@ class SampleMapperTest {
         result.setThreadName("10.0.0.5:1099-Users 1-1");
         assertEquals("10.0.0.5:1099", distributed.map(result).hostname);
 
-        result.setThreadName("10.0.0.5:1099-api:80-Users 1-1");
-        assertEquals("10.0.0.5:1099", distributed.map(result).hostname);
-
-        result.setThreadName("Users 1-1");
-        assertNull(distributed.map(result).hostname);
+        for (String engine : new String[] {"10.0.0.5:1099", "10.0.0.5", "agent-1:1099", "[fe80::1]:1099", "[fe80::1]"}) {
+            result.setThreadName(engine + "-api:80-Users 1-1");
+            assertEquals(engine, distributed.map(result).hostname);
+        }
+        for (String unknown : new String[] {"Users 1-1", "agent-1-Users 1-1"}) {
+            result.setThreadName(unknown);
+            assertNull(distributed.map(result).hostname);
+        }
     }
 
     @Test

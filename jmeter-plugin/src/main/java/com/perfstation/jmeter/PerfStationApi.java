@@ -137,12 +137,24 @@ class PerfStationApi implements Closeable {
         if (id == null) {
             throw new IOException("The answer has no test run ID. Examine the parameter " + PluginConfig.URL);
         }
-        // A different ID means that somebody deleted the test run and PerfStation created a new one.
-        if (token == null || (itemId != null && !itemId.equals(id))) {
+        if (itemId != null && !itemId.equals(id)) {
+            // Somebody deleted the test run, and PerfStation created a new one. Do not leave it in progress.
+            endEmptyRun(id);
+            throw new RunClosedException();
+        }
+        if (token == null) {
             throw new RunClosedException();
         }
         itemId = id;
         ingestionToken = token;
+    }
+
+    private void endEmptyRun(String id) {
+        try {
+            stopRun(id, INCOMPLETE);
+        } catch (IOException e) {
+            log.warn("The empty test run {} possibly stays in progress: {}", id, e.toString());
+        }
     }
 
     String runUrl() {
@@ -193,6 +205,9 @@ class PerfStationApi implements Closeable {
                 return Delivery.UNAUTHORIZED;
             case 409:
                 return Delivery.RUN_CLOSED;
+            case 408:
+                // A proxy can send this after it gave the batch to the listener.
+                return Delivery.UNKNOWN;
             case 413:
                 return Delivery.TOO_LARGE;
             case 429:
@@ -204,11 +219,15 @@ class PerfStationApi implements Closeable {
 
     /** Ends the test run. A null status means that the plugin does not know how the test ended. */
     void stopRun(String status) throws IOException {
+        stopRun(itemId, status);
+    }
+
+    private void stopRun(String id, String status) throws IOException {
         JsonObject body = new JsonObject();
         if (status != null) {
             body.addProperty("status", status);
         }
-        callWithRetries(() -> jsonRequest(new HttpPost(itemUrl() + "/stop-async"), GSON.toJson(body)));
+        callWithRetries(() -> jsonRequest(new HttpPost(itemsUrl() + "/" + id + "/stop-async"), GSON.toJson(body)));
     }
 
     /**
@@ -217,7 +236,7 @@ class PerfStationApi implements Closeable {
      */
     boolean markIncomplete(String text) throws IOException {
         // The update replaces these fields, so send back the values that a user possibly changed during the test.
-        JsonObject stored = parse(call(withApiToken(new HttpGet(itemUrl()))));
+        JsonObject stored = parse(callWithRetries(() -> withApiToken(new HttpGet(itemUrl()))));
         String note = string(stored, "note");
         String newNote = note == null || note.isEmpty() ? text : note + " | " + text;
         boolean hasSpace = newNote.length() <= MAX_NOTE_LENGTH;
@@ -229,7 +248,7 @@ class PerfStationApi implements Closeable {
         if (!FAILED.equals(string(stored, "status"))) {
             update.addProperty("status", INCOMPLETE);
         }
-        call(jsonRequest(new HttpPut(itemUrl()), GSON.toJson(update)));
+        callWithRetries(() -> jsonRequest(new HttpPut(itemUrl()), GSON.toJson(update)));
         return hasSpace;
     }
 

@@ -68,8 +68,9 @@ only the host name.
 - PerfStation cannot store a number above 2,147,483,647. The plugin omits such a value.
 - The plugin shortens a response message and an assertion message to 4,096 characters.
 - PerfStation cannot store a sample without a label. The plugin counts it as not stored.
-- In a distributed test, the generator name is the address of the remote engine, for example
-  `10.0.0.5:1099`.
+- In a distributed test, the generator name is the address of the remote engine from `-R` or
+  `remote_hosts`, for example `10.0.0.5:1099`. Write a host name with its port, for example
+  `agent-1:1099`: without the port, the plugin cannot find it in the thread name.
 
 Do not also upload the JTL file of the same test: PerfStation then has two test runs.
 
@@ -94,7 +95,7 @@ when it is certain that PerfStation did not store it:
 | No connection, or HTTP 429 | Sends the batch again, with a longer pause after each attempt. |
 | HTTP 403: the ingestion token is not valid any more. It is valid for 24 hours. | Gets a new token for the same test run, and sends the batch again. |
 | HTTP 413: the request is too large | Divides the batch and sends the parts. |
-| No answer after the request, or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, and sends one sample at a time until PerfStation gives a clear answer. |
+| No answer after the request, HTTP 408 or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, and sends one sample at a time until PerfStation gives a clear answer. |
 | HTTP 409: the test run is closed | Stops. Counts all other samples as not stored. |
 | A different answer | Counts the samples as not stored, and continues with the next batch. |
 
@@ -102,7 +103,7 @@ when it is certain that PerfStation did not store it:
 for 60 seconds. If not all samples are stored for certain, the plugin:
 
 - sets the test execution to `incomplete`. The run result cannot be **Passed** then. If somebody else
-  already ended the test run as `failed`, the plugin keeps that value.
+  already set `failed`, the plugin keeps that value.
 - adds the numbers to the note of the test run, if the note has space for them.
 - writes the numbers to the console and to `jmeter.log`.
 
@@ -111,7 +112,7 @@ the test was successful.
 
 **When somebody stops the JMeter process** (Ctrl+C, or a pipeline that is cancelled), the plugin has
 10 seconds. It sends the samples that are left for at most 5 seconds, and then ends the test run as
-`incomplete`. It counts the samples that the test creates in this time as not stored. If the test
+`incomplete`, also when somebody set `failed` before. It counts the samples that the test creates in this time as not stored. If the test
 already completed and PerfStation stored all samples, the plugin does not set `incomplete`. If the
 process ends immediately (for example `kill -9`), the test run stays in progress in PerfStation.
 

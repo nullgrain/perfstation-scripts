@@ -14,8 +14,12 @@ final class SampleMapper {
     /** The listener refuses a label that has only these characters. They are the white space of JavaScript. */
     private static final Pattern BLANK = Pattern.compile(
             "[\\t-\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*");
-    /** In a distributed test, JMeter starts each thread name with the address of the remote engine. */
-    private static final Pattern REMOTE_ENGINE = Pattern.compile("^(\\S+?:\\d+)-");
+    /**
+     * In a distributed test, JMeter starts each thread name with the address of the remote engine, as the user wrote
+     * it. A host name without a port looks the same as a part of the thread group name, so it is not recognized.
+     */
+    private static final Pattern REMOTE_ENGINE = Pattern.compile(
+            "^(\\d+(?:\\.\\d+){3}(?::\\d+)?|\\[[^\\]\\s]+](?::\\d+)?|[^\\s:]+:\\d+)-");
 
     private final String localHostname;
 

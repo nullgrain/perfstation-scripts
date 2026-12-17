@@ -134,7 +134,7 @@ class SampleSenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 500, 502, 504, 200})
+    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 408, 500, 502, 504, 200})
     void doesNotRepeatABatchWithAnUnknownResult(int status) {
         server.batchStatuses.add(status);
         add(700);
@@ -192,16 +192,106 @@ class SampleSenderTest {
     }
 
     @Test
-    void endsInTimeWhenTheListenerIsSlow() {
-        server.batchDelayMs = 300;
-        add(10_000);
+    void reportsABatchWithoutAnAnswerAsUnknown() throws Exception {
+        allowBatches(1);
+        add(1_700);
         sender.start();
-        sender.limitTime(1_000);
+        waitForBatches(2);
+        sender.limitTime(300);
 
-        DeliveryReport report = sender.finish(60_000);
+        assertReport(sender.finish(60_000), 500, 700, 500);
+    }
 
-        assertTrue(report.stored > 0 && report.notStored() > 0, report.toString());
-        assertEquals(500, report.unknown);
+    @Test
+    void startsNoRequestAfterTheTimeLimit() throws Exception {
+        // An unknown batch, an answer of the available listener, and then one sample that is not accepted.
+        server.batchStatuses.addAll(Arrays.asList(500, 400, 429, 429, 429, 429));
+        add(1_200);
+        sender.start();
+
+        sender.limitTime(700);
+
+        waitForTheEndOfTheSender();
+        assertReport(sender.finish(LIMIT_MS), 0, 700, 500);
+        assertEquals(Arrays.asList(500, 1), batchSizes());
+    }
+
+    @Test
+    void doesNotStayInAPauseAfterTheReport() throws Exception {
+        server.close();
+        add(1);
+        sender.start();
+        sender.finish(4_000); // The pause is 4 seconds at this time.
+
+        long start = System.nanoTime();
+        waitForTheEndOfTheSender();
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 1_000);
+    }
+
+    @Test
+    void sendsABatchAgainAfterTooManyRequests() {
+        server.batchStatuses.addAll(Arrays.asList(429, 429));
+        add(10);
+        sender.start();
+
+        assertReport(sender.finish(LIMIT_MS), 10, 0, 0);
+        assertEquals(Arrays.asList(10, 10, 10), batchSizes());
+    }
+
+    @Test
+    void stopsWhenSomebodyDeletedTheRun() {
+        server.batchStatuses.add(403);
+        server.itemId = "00000000-0000-4000-8000-000000000002";
+        add(1_200);
+        sender.start();
+
+        assertReport(sender.finish(LIMIT_MS), 0, 1_200, 0);
+        // PerfStation created a new test run, so the plugin must end it.
+        FakePerfStation.Request stop = server.requests("/stop-async").get(0);
+        assertTrue(stop.path.contains(server.itemId), stop.path);
+        assertEquals("incomplete", stop.body.get("status").getAsString());
+        assertEquals(1, batchSizes().size());
+    }
+
+    @Test
+    void stopsWhenTheRunGetsNoNewToken() {
+        server.batchStatuses.add(403);
+        server.withoutToken = true;
+        add(1_200);
+        sender.start();
+
+        assertReport(sender.finish(LIMIT_MS), 0, 1_200, 0);
+        assertEquals(0, server.requests("/stop-async").size());
+    }
+
+    @Test
+    void getsANewTokenAfterAServerError() {
+        server.batchStatuses.add(403);
+        server.startStatuses.add(503);
+        add(10);
+        sender.start();
+
+        assertReport(sender.finish(LIMIT_MS), 10, 0, 0);
+        assertEquals(3, server.requests("/start-async").size());
+    }
+
+    private void allowBatches(int count) {
+        server.batchPermits.drainPermits();
+        server.batchPermits.release(count);
+    }
+
+    private void waitForBatches(int count) throws InterruptedException {
+        while (batchSizes().size() < count) {
+            Thread.sleep(10);
+        }
+    }
+
+    private static void waitForTheEndOfTheSender() throws InterruptedException {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().equals("perfstation-sample-sender")) {
+                thread.join();
+            }
+        }
     }
 
     @ParameterizedTest

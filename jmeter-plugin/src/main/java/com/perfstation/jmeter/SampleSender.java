@@ -96,6 +96,8 @@ final class SampleSender {
         }
         synchronized (this) {
             stopped = true;
+            // Do not leave the thread in a pause: the caller closes the HTTP client now.
+            thread.interrupt();
             // A batch can be on its way now. Without an answer, its result is unknown.
             return new DeliveryReport(received, stored, unknown + inFlight);
         }
@@ -112,7 +114,7 @@ final class SampleSender {
     private void run() {
         List<Sample> batch = new ArrayList<>(batchSize);
         try {
-            while (!stopped) {
+            while (!isStopped()) {
                 collect(batch);
                 if (batch.isEmpty() && isFinishing() && buffer.isEmpty()) {
                     return;
@@ -132,8 +134,8 @@ final class SampleSender {
     }
 
     private void collect(List<Sample> batch) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FLUSH_INTERVAL_MS);
-        while (batch.size() < batchSize && System.nanoTime() - deadline < 0) {
+        long flushTime = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FLUSH_INTERVAL_MS);
+        while (batch.size() < batchSize && System.nanoTime() - flushTime < 0) {
             boolean last = isFinishing();
             if (buffer.drainTo(batch, batchSize - batch.size()) == 0) {
                 if (last) {
@@ -153,7 +155,7 @@ final class SampleSender {
      */
     private void deliver(List<Sample> batch) throws InterruptedException {
         int next = 0;
-        while (unknownPauseMs > 0 && next < batch.size() && !stopped) {
+        while (unknownPauseMs > 0 && next < batch.size()) {
             if (!waitForListener()) {
                 log.error("PerfStation is not available. {} samples are not stored", batch.size() - next);
                 return;
@@ -167,6 +169,9 @@ final class SampleSender {
     }
 
     private void transfer(List<Sample> batch) throws InterruptedException {
+        if (isStopped()) {
+            return;
+        }
         byte[] body = api.encodeBatch(batch);
         if (body.length > MAX_BATCH_BYTES && batch.size() > 1) {
             deliverHalves(batch);
@@ -178,7 +183,7 @@ final class SampleSender {
             Delivery delivery = send(body, batch.size());
             unknownPauseMs = delivery != Delivery.UNKNOWN ? 0
                     : Math.min(Math.max(unknownPauseMs * 2, FIRST_RETRY_MS), MAX_RETRY_MS);
-            if (delivery == Delivery.UNAUTHORIZED && !newToken) {
+            if (delivery == Delivery.UNAUTHORIZED && !newToken && !isStopped()) {
                 // The token is valid for 24 hours, so a long test needs a new one.
                 delivery = renewToken();
                 newToken = delivery == Delivery.STORED;
@@ -217,7 +222,7 @@ final class SampleSender {
 
     /** The final report must know each batch that is on its way. After the report, returns false. */
     private synchronized boolean reserve(int samples) {
-        if (stopped) {
+        if (isStopped()) {
             return false;
         }
         inFlight = samples;
@@ -276,12 +281,23 @@ final class SampleSender {
 
     /** Waits without a limit during the test. At the end of the test, returns false when the time is over. */
     private boolean waitForRetry(long retryMs) throws InterruptedException {
+        if (isStopped()) {
+            return false;
+        }
         if (isFinishing()) {
             TimeUnit.MILLISECONDS.sleep(retryMs);
         } else {
             finishing.await(retryMs, TimeUnit.MILLISECONDS);
         }
-        return !isTimeOver();
+        return !isStopped();
+    }
+
+    /** Also stops the transfer when the time is over, so that no request starts after the limit. */
+    private boolean isStopped() {
+        if (isTimeOver()) {
+            stopped = true;
+        }
+        return stopped;
     }
 
     private boolean isFinishing() {

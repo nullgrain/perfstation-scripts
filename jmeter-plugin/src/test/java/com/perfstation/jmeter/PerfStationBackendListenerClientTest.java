@@ -9,7 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 import org.apache.jmeter.config.Arguments;
 import org.apache.jmeter.samplers.SampleResult;
 import org.apache.jmeter.visualizers.backend.BackendListenerContext;
@@ -105,7 +108,8 @@ class PerfStationBackendListenerClientTest {
         assertEquals("changed during the test", update.body.get("name").getAsString());
         assertEquals("staging", update.body.get("environment").getAsString());
         assertEquals("incomplete", update.body.get("status").getAsString());
-        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+        // The mark set the status, so the stop request keeps it.
+        assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
     }
 
     @Test
@@ -119,18 +123,101 @@ class PerfStationBackendListenerClientTest {
         FakePerfStation.Request update = server.requests(ITEM).get(1);
         assertEquals(server.note, update.body.get("note").getAsString());
         assertEquals("incomplete", update.body.get("status").getAsString());
-        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+        // The mark set the status, so the stop request keeps it.
+        assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
     }
 
     @Test
     void keepsTheStatusFailed() throws Exception {
-        server.batchStatuses.add(409);
+        server.batchStatuses.add(500);
         server.status = "failed";
         client.setupTest(context);
         sendSample("GET /health");
         client.teardownTest(context);
 
         assertFalse(server.requests(ITEM).get(1).body.has("status"));
+        assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
+    }
+
+    @Test
+    void marksTheRunAfterAServerError() throws Exception {
+        server.batchStatuses.add(500);
+        server.itemStatuses.add(503);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertEquals(Arrays.asList("GET", "GET", "PUT"), methods(server.requests(ITEM)));
+    }
+
+    @Test
+    void setsTheStatusWithTheStopRequestWhenTheMarkFailed() throws Exception {
+        server.batchStatuses.add(500);
+        server.itemStatuses.add(404);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+    }
+
+    @Test
+    void endsTheRunBeforeTheNoteWhenTheJvmStops() throws Exception {
+        server.batchStatuses.add(500);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.finishOnShutdown();
+        client.teardownTest(context);
+
+        assertStoppedBeforeTheNote();
+    }
+
+    @Test
+    void endsTheRunBeforeTheNoteWhenTheJvmStopsDuringTheFinalTransfer() throws Exception {
+        server.batchPermits.drainPermits();
+        client.setupTest(context);
+        sendSample("GET /health");
+        Thread teardown = new Thread(() -> client.teardownTest(context));
+        teardown.start();
+        while (server.requests("/log-samples").isEmpty()) {
+            Thread.sleep(10);
+        }
+        client.finishOnShutdown();
+        teardown.join();
+
+        assertStoppedBeforeTheNote();
+    }
+
+    @Test
+    void doesNotMarkACompleteTestWhenTheJvmStopsDuringTheFinalTransfer() throws Exception {
+        server.batchPermits.drainPermits();
+        client.setupTest(context);
+        sendSample("GET /health");
+        Thread teardown = new Thread(() -> client.teardownTest(context));
+        teardown.start();
+        while (server.requests("/log-samples").isEmpty() || teardown.getState() != Thread.State.TIMED_WAITING) {
+            Thread.sleep(10);
+        }
+        Thread hook = new Thread(client::finishOnShutdown);
+        hook.start();
+        server.batchPermits.release();
+        hook.join();
+        teardown.join();
+
+        assertEquals(1, server.requests(ITEM + "/stop-async").size());
+        assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
+    }
+
+    private void assertStoppedBeforeTheNote() {
+        List<FakePerfStation.Request> last = server.requests.subList(server.requests.size() - 3, server.requests.size());
+        assertEquals(Arrays.asList("POST", "GET", "PUT"), methods(last));
+        assertEquals(ITEM + "/stop-async", last.get(0).path);
+        assertEquals("incomplete", last.get(0).body.get("status").getAsString());
+        assertEquals(1, server.requests(ITEM + "/stop-async").size());
+    }
+
+    private static List<String> methods(List<FakePerfStation.Request> requests) {
+        return requests.stream().map(request -> request.method).collect(Collectors.toList());
     }
 
     @Test

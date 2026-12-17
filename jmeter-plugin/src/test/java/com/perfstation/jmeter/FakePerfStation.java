@@ -4,6 +4,8 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,6 +21,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import javax.net.ssl.SSLContext;
 
 /** An HTTP server with the PerfStation endpoints that the plugin uses. */
 final class FakePerfStation implements AutoCloseable {
@@ -50,6 +54,12 @@ final class FakePerfStation implements AutoCloseable {
     volatile int maxBatchSamples = Integer.MAX_VALUE;
     volatile String note;
     volatile String status = "none";
+    volatile String itemId = ITEM_ID;
+    volatile boolean withoutToken;
+    /** Each batch needs a permit before the answer. */
+    final Semaphore batchPermits = new Semaphore(Integer.MAX_VALUE);
+    /** Status codes of the next requests for the test run. An empty queue means 200. */
+    final Deque<Integer> itemStatuses = new ArrayDeque<>();
     /** The time that the listener needs for a batch. */
     volatile long batchDelayMs;
     volatile boolean closeConnections;
@@ -63,7 +73,21 @@ final class FakePerfStation implements AutoCloseable {
     }
 
     FakePerfStation(int port) throws IOException {
-        server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 0);
+        this(HttpServer.create(address(port), 0));
+    }
+
+    static FakePerfStation withTls(SSLContext context) throws IOException {
+        HttpsServer server = HttpsServer.create(address(0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(context));
+        return new FakePerfStation(server);
+    }
+
+    private static InetSocketAddress address(int port) throws IOException {
+        return new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port);
+    }
+
+    private FakePerfStation(HttpServer server) {
+        this.server = server;
         server.setExecutor(executor);
         server.createContext("/", this::handle);
         server.start();
@@ -74,20 +98,23 @@ final class FakePerfStation implements AutoCloseable {
     }
 
     String url() {
-        return "http://127.0.0.1:" + port();
+        return (server instanceof HttpsServer ? "https" : "http") + "://127.0.0.1:" + port();
     }
 
     PluginConfig config() {
         return config(url());
     }
 
-    static PluginConfig config(String url) {
+    static PluginConfig config(String url, String... more) {
         Map<String, String> parameters = new HashMap<>();
         parameters.put(PluginConfig.URL, url);
         parameters.put(PluginConfig.PROJECT, "shop");
         parameters.put(PluginConfig.SCENARIO, "check out/1");
         parameters.put(PluginConfig.ENVIRONMENT, "staging");
         parameters.put(PluginConfig.API_TOKEN, API_TOKEN);
+        for (int i = 0; i < more.length; i += 2) {
+            parameters.put(more[i], more[i + 1]);
+        }
         return new PluginConfig(parameters::get, name -> null);
     }
 
@@ -103,18 +130,40 @@ final class FakePerfStation implements AutoCloseable {
         return found;
     }
 
-    private synchronized void handle(HttpExchange exchange) throws IOException {
+    private void handle(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getRawPath();
         JsonObject body = new Gson().fromJson(read(exchange.getRequestBody()), JsonObject.class);
         String token = exchange.getRequestHeaders().getFirst("x-access-token");
         requests.add(new Request(exchange.getRequestMethod(), path, token, body));
+        if (path.equals("/api/v1/test-run/log-samples") && body.getAsJsonArray("samples").size() > 0) {
+            holdBatch();
+        }
+        answer(exchange, path, token, body);
+    }
+
+    private void holdBatch() {
+        try {
+            batchPermits.acquire();
+            Thread.sleep(batchDelayMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private synchronized void answer(HttpExchange exchange, String path, String token, JsonObject body)
+            throws IOException {
         if (path.equals("/api/v1/test-run/log-samples")) {
             handleBatch(exchange, body);
         } else if (path.endsWith("/start-async")) {
             int status = startStatuses.isEmpty() ? 201 : startStatuses.poll();
-            answer(exchange, status, status == 201
-                    ? "{\"itemId\":\"" + ITEM_ID + "\",\"ingestionToken\":\"" + ingestionToken(++tokens) + "\"}"
-                    : "{\"message\":\"bad token " + token + "\"}");
+            JsonObject run = new JsonObject();
+            run.addProperty("itemId", itemId);
+            if (!withoutToken) {
+                run.addProperty("ingestionToken", ingestionToken(++tokens));
+            }
+            answer(exchange, status, status == 201 ? run.toString() : "{\"message\":\"bad token " + token + "\"}");
+        } else if (!itemStatuses.isEmpty()) {
+            answer(exchange, itemStatuses.poll(), "");
         } else if (exchange.getRequestMethod().equals("GET")) {
             JsonObject item = new JsonObject();
             item.addProperty("environment", "staging");
@@ -133,11 +182,6 @@ final class FakePerfStation implements AutoCloseable {
 
     private void handleBatch(HttpExchange exchange, JsonObject body) throws IOException {
         int samples = body.getAsJsonArray("samples").size();
-        try {
-            Thread.sleep(batchDelayMs);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
         int status = batchStatuses.isEmpty() ? 201 : batchStatuses.poll();
         if (samples > maxBatchSamples) {
             status = 413;

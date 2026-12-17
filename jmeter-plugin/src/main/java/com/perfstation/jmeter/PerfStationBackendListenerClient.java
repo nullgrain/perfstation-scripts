@@ -31,6 +31,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     private Thread shutdownHook;
     private final AtomicBoolean finishStarted = new AtomicBoolean();
     private final CountDownLatch finished = new CountDownLatch(1);
+    private volatile boolean shuttingDown;
 
     @Override
     public Arguments getDefaultParameters() {
@@ -72,7 +73,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         api = new PerfStationApi(config);
         try {
             api.startRun();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             api.close();
             throw e;
         }
@@ -129,7 +130,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     }
 
     /** Without this, the test run stays in progress when somebody stops the JMeter process during the test. */
-    private void finishOnShutdown() {
+    void finishOnShutdown() {
+        shuttingDown = true;
         // This limit is also for a transfer that started at the end of the test.
         sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
         Thread worker = new Thread(() -> finish(true), "perfstation-finish");
@@ -159,13 +161,14 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             if (!report.isComplete()) {
                 log.error("The samples in PerfStation are not complete. {}", report);
             }
-            if (!report.isComplete() && !interrupted) {
-                markIncomplete(report);
-            }
+            // When the time is short, end the test run before the note.
+            boolean stopFirst = interrupted || shuttingDown;
+            boolean marked = !report.isComplete() && !stopFirst && markIncomplete(report);
             // The plugin cannot know if a test that ended was successful, so it reports only a known problem.
-            api.stopRun(report.isComplete() && !interrupted ? null : PerfStationApi.INCOMPLETE);
-            if (!report.isComplete() && interrupted) {
-                // The time is short, so end the test run before the note.
+            // After the mark, the stored value is correct: "incomplete", or "failed" from somebody else.
+            boolean keepStatus = marked || report.isComplete() && !interrupted;
+            api.stopRun(keepStatus ? null : PerfStationApi.INCOMPLETE);
+            if (!report.isComplete() && stopFirst) {
                 markIncomplete(report);
             }
             log.info("The test run ended. {}", report);
@@ -184,13 +187,16 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
     }
 
-    private void markIncomplete(DeliveryReport report) {
+    /** Returns false when the request failed. */
+    private boolean markIncomplete(DeliveryReport report) {
         try {
             if (!api.markIncomplete("JMeter plugin: " + report)) {
                 log.warn("The note of the test run has no space for the number of missing samples");
             }
+            return true;
         } catch (IOException e) {
             log.warn("The plugin cannot mark the test run as incomplete: {}", e.toString());
+            return false;
         }
     }
 }
