@@ -1,7 +1,7 @@
 name: perfstation
 
 x-backend-image: &backend-image
-  image: ghcr.io/nullgrain/perfstation-backend:0.1.0-beta.4
+  image: ghcr.io/nullgrain/perfstation-backend:0.1.0-beta.5
 
 x-database-env: &database-env
   DB_HOST: db
@@ -11,7 +11,7 @@ x-database-env: &database-env
 
 services:
   fe:
-    image: ghcr.io/nullgrain/perfstation-frontend:0.1.0-beta.4
+    image: ghcr.io/nullgrain/perfstation-frontend:0.1.0-beta.5
     command: ["nginx", "-c", "/etc/nginx/nginx-https.conf", "-g", "daemon off;"]
     ports:
       - target: 443
@@ -52,7 +52,7 @@ services:
     restart: unless-stopped
 
   listener:
-    image: ghcr.io/nullgrain/perfstation-listener:0.1.0-beta.4
+    image: ghcr.io/nullgrain/perfstation-listener:0.1.0-beta.5
     environment: *database-env
     depends_on:
       migration:

@@ -6,6 +6,14 @@ release creates them, so do not change them in this repository.
 The files in this directory have the license of this repository. The PerfStation
 images have their own license: the [PerfStation EULA](https://perfstation.com/eula).
 
+The backend image contains the EULA of its release in `/licenses/EULA.txt`. Each image
+contains the licenses of third-party components in `/licenses`, and has a list of its
+components (SBOM):
+
+```sh
+docker buildx imagetools inspect ghcr.io/nullgrain/perfstation-backend:<version> --format '{{json .SBOM}}'
+```
+
 ## Quick start on your computer
 
 Requires Docker with Docker Compose, OpenSSL, and curl:

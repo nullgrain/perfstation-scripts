@@ -7,7 +7,7 @@ umask 077
 cd -- "$(dirname -- "$0")"
 
 # Empty in the source repository: the script builds the images. render-release.sh sets the release version.
-version=0.1.0-beta.4
+version=0.1.0-beta.5
 
 trap 'rm -f compose.yaml.new local/.env.new local/tls/*.new' EXIT
 
