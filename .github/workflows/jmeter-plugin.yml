@@ -23,5 +23,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
       # Compiles the plugin, runs the unit tests, and checks that the jar has no foreign classes.
       - run: ./gradlew build
