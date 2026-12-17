@@ -6,7 +6,8 @@ during the test, and ends the test run. You do not need to upload a JTL file.
 
 ## Requirements
 
-- JMeter 5.x on Java 8 or later. The plugin is tested with JMeter 5.6.3 on Java 21.
+- JMeter 5.x on Java 8 or later. The plugin is tested with JMeter 5.0, 5.1.1, 5.2.1, 5.3, 5.4.3
+  and 5.5 on Java 8, with JMeter 5.4.3 and 5.5 on Java 17, and with JMeter 5.6.3 on Java 21.
 - A PerfStation installation, with an existing project and scenario.
 - A PerfStation API token with the permission to read and write.
 
@@ -37,6 +38,9 @@ the console, together with the number of stored samples:
 ```text
 PerfStation: 50000 samples: 50000 stored, 0 not stored, 0 unknown. https://perfstation.example.com/project/shop/scenario/checkout/item/…
 ```
+
+In the JMeter window, the plugin also shows a message when the test did not start or when
+PerfStation did not store all samples.
 
 ## Parameters
 
@@ -126,6 +130,9 @@ directory of JMeter.
 
 If the process ends immediately (for example `kill -9`), the test run stays in progress in
 PerfStation.
+
+In a distributed test, Ctrl+C stops only the controller. The remote engines continue the load
+until their test ends. To stop them too, use `shutdown.sh` on the controller.
 
 ## Build
 

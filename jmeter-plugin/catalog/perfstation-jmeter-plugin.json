@@ -14,6 +14,14 @@
         "jmeter-core",
         "jmeter-components"
       ]
+    },
+    "0.1.1": {
+      "changes": "In the JMeter window, shows a message when the test did not start or when PerfStation did not store all samples. Before, the message was only in the console and in jmeter.log.",
+      "downloadUrl": "https://github.com/nullgrain/perfstation-scripts/releases/download/jmeter-plugin-v0.1.1/perfstation-jmeter-plugin-0.1.1.jar",
+      "depends": [
+        "jmeter-core",
+        "jmeter-components"
+      ]
     }
   }
 }
