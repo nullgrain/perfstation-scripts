@@ -32,6 +32,8 @@ In a distributed test, only the controller needs the plugin and the API token.
    `com.perfstation.jmeter.PerfStationBackendListenerClient`.
 4. Set the parameters and start the test.
 
+![The PerfStation Backend Listener in the JMeter window](docs/jmeter-window.png)
+
 The address of the test run is in `jmeter.log`. At the end of the test, JMeter also writes it to
 the console, together with the number of stored samples:
 
@@ -145,9 +147,9 @@ Requires a JDK, version 17 or later:
 The jar is in `build/libs`. The build runs the unit tests and checks that the jar has no classes of
 JMeter, SLF4J or other libraries. Gson is in the jar, in the package `com.perfstation.jmeter.shaded`.
 
-The directory [`catalog`](catalog/perfstation-jmeter-plugin.json) has a draft entry for the
-[JMeter Plugins catalog](https://jmeter-plugins.org/wiki/SubmitYourPlugin/). The version in the
-entry, in the file name of the jar, and in `build.gradle` must be the same.
+The file [`catalog/perfstation-jmeter-plugin.json`](catalog/perfstation-jmeter-plugin.json) is the
+entry for the [JMeter Plugins catalog](https://jmeter-plugins.org/wiki/SubmitYourPlugin/). The
+version in the entry, in the file name of the jar, and in `build.gradle` must be the same.
 
 ## Release
 
@@ -163,6 +165,10 @@ entry, in the file name of the jar, and in `build.gradle` must be the same.
 
 GitHub then builds the jar, runs the tests, and publishes a release with the jar and its SHA-256
 checksum. It publishes nothing when the versions are different or when the commit is not in `main`.
+
+4. Add the new version to the entry `perfstation-jmeter-plugin` in `site/dat/repo/various.json` of
+   [undera/jmeter-plugins](https://github.com/undera/jmeter-plugins) with a pull request. The
+   Plugins Manager of JMeter offers the version after the merge.
 
 ## License
 
