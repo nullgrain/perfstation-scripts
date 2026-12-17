@@ -28,10 +28,17 @@ class PerfStationBackendListenerClientTest {
     private static final String ITEM = ITEMS + "/" + FakePerfStation.ITEM_ID;
 
     private boolean distributed;
+    /** The default is a test that does not stop in time. */
+    private Runnable stopLocalTest = () -> { };
     private final PerfStationBackendListenerClient client = new PerfStationBackendListenerClient() {
         @Override
         boolean isStartedByLocalEngine() {
             return !distributed;
+        }
+
+        @Override
+        void stopLocalTest() {
+            stopLocalTest.run();
         }
     };
     private final PrintStream standardOutput = System.out;
@@ -157,6 +164,36 @@ class PerfStationBackendListenerClientTest {
         client.setupTest(context);
         sendSample("GET /health");
         client.teardownTest(context);
+
+        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+    }
+
+    @Test
+    void endsTheTestInTheUsualWayWhenItStopsInTime() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        stopLocalTest = () -> new Thread(() -> {
+            sendSample("GET /last");
+            client.teardownTest(context);
+        }).start();
+        client.finishOnShutdown();
+
+        assertEquals(Arrays.asList("GET /health", "GET /last"), server.stored);
+        assertEquals(1, server.requests(ITEM + "/stop-async").size());
+        assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
+        assertTrue(log.toString().contains("PerfStation: the test was stopped before its end. "
+                + "2 samples: 2 stored, 0 not stored, 0 unknown."), log.toString());
+    }
+
+    @Test
+    void doesNotStopADistributedTest() throws Exception {
+        distributed = true;
+        stopLocalTest = () -> {
+            throw new AssertionError("The test threads are on other hosts");
+        };
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.finishOnShutdown();
 
         assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
     }

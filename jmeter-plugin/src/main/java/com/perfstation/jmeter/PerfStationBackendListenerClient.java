@@ -20,18 +20,22 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
 
     private static final Logger log = LoggerFactory.getLogger(PerfStationBackendListenerClient.class);
     private static final long NO_PROGRESS_LIMIT_MS = 60_000;
-    private static final long SHUTDOWN_LIMIT_MS = 10_000;
-    /** The other part of the shutdown time is for the request that ends the test run. */
-    private static final long SHUTDOWN_TRANSFER_LIMIT_MS = 5_000;
+    /** The three parts of the shutdown time. Docker, for example, kills a process after 10 seconds. */
+    private static final long SHUTDOWN_TEST_LIMIT_MS = 4_000;
+    private static final long SHUTDOWN_TRANSFER_LIMIT_MS = 4_000;
+    private static final long SHUTDOWN_END_RUN_LIMIT_MS = 2_000;
     private static final String NO_TEST_RUN = "PerfStation: THIS TEST HAS NO TEST RUN IN PERFSTATION. ";
 
     private PerfStationApi api;
     private SampleMapper mapper;
     private SampleSender sender;
     private Thread shutdownHook;
+    private boolean localEngine;
     private final AtomicBoolean finishStarted = new AtomicBoolean();
+    private final CountDownLatch testEnded = new CountDownLatch(1);
     private final CountDownLatch finished = new CountDownLatch(1);
     private volatile boolean shuttingDown;
+    private volatile boolean stoppedEarly;
 
     @Override
     public Arguments getDefaultParameters() {
@@ -77,7 +81,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             api.close();
             throw e;
         }
-        mapper = new SampleMapper(isStartedByLocalEngine() ? JMeterUtils.getLocalHostName() : null);
+        localEngine = isStartedByLocalEngine();
+        mapper = new SampleMapper(localEngine ? JMeterUtils.getLocalHostName() : null);
         sender = new SampleSender(api, config.batchSize, SampleSender.BUFFER_CAPACITY);
         sender.start();
         shutdownHook = new Thread(this::finishOnShutdown, "perfstation-shutdown");
@@ -129,26 +134,51 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
     }
 
-    /** Without this, the test run stays in progress when somebody stops the JMeter process during the test. */
+    /**
+     * Without this, the test run stays in progress when somebody stops the JMeter process during the test. JMeter
+     * itself does not stop the test threads, so the plugin asks it to. The test then ends in the usual way.
+     */
     void finishOnShutdown() {
         shuttingDown = true;
+        if (testEnded.getCount() > 0) {
+            stoppedEarly = true;
+            if (localEngine) {
+                tellUser("PerfStation: the test stops now. This can take some seconds.");
+                stopLocalTest();
+                await(testEnded, SHUTDOWN_TEST_LIMIT_MS);
+            }
+        }
         // This limit is also for a transfer that started at the end of the test.
         sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
         Thread worker = new Thread(() -> finish(true), "perfstation-finish");
         worker.setDaemon(true);
         worker.start();
+        await(finished, SHUTDOWN_TRANSFER_LIMIT_MS + SHUTDOWN_END_RUN_LIMIT_MS);
+    }
+
+    /** The threads complete their current requests. An immediate stop would add failed samples to the test run. */
+    void stopLocalTest() {
+        StandardJMeterEngine.stopEngine();
+    }
+
+    private static void await(CountDownLatch latch, long limitMs) {
         try {
-            finished.await(SHUTDOWN_LIMIT_MS, TimeUnit.MILLISECONDS);
+            latch.await(limitMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    /** The end of the test and the end of the JVM can be at the same time. Only the first call ends the test run. */
+    /**
+     * The end of the test and the end of the JVM can be at the same time. Only the first call ends the test run.
+     *
+     * @param interrupted the test threads possibly still run
+     */
     private void finish(boolean interrupted) {
         if (!finishStarted.compareAndSet(false, true)) {
             return;
         }
+        testEnded.countDown();
         try {
             endRun(sender.finish(NO_PROGRESS_LIMIT_MS), interrupted);
         } finally {
@@ -172,7 +202,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 markIncomplete(report);
             }
             log.info("The test run ended. {}", report);
-            tellUser("PerfStation: " + (interrupted ? "the test was stopped before its end. " : "")
+            tellUser("PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
                     + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl());
         } catch (IOException e) {
             log.error("The plugin cannot end the test run", e);
