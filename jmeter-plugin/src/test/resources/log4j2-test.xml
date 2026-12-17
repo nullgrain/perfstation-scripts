@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+  <Appenders>
+    <!-- follow: a test can replace System.out to read the log. -->
+    <Console name="out" target="SYSTEM_OUT" follow="true">
+      <PatternLayout pattern="%d{ABSOLUTE} %p %c: %m%n%throwable"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <Root level="debug">
+      <AppenderRef ref="out"/>
+    </Root>
+    <!-- These loggers write the HTTP headers. JMeter does not turn them on. -->
+    <Logger name="org.apache.http" level="info"/>
+  </Loggers>
+</Configuration>
