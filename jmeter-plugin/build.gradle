@@ -1,0 +1,76 @@
+plugins {
+    id 'java'
+    id 'com.gradleup.shadow' version '9.2.2'
+}
+
+group = 'com.perfstation'
+version = '0.1.0'
+
+repositories {
+    mavenCentral()
+}
+
+// JMeter loads these libraries from its own lib directory, so they must not be in the plugin jar.
+configurations {
+    jmeter
+    compileOnly.extendsFrom jmeter
+    testImplementation.extendsFrom jmeter
+}
+
+def jmeterVersion = '5.6.3'
+
+dependencies {
+    jmeter "org.apache.jmeter:ApacheJMeter_core:$jmeterVersion"
+    jmeter "org.apache.jmeter:ApacheJMeter_components:$jmeterVersion"
+    jmeter 'org.apache.httpcomponents:httpclient:4.5.14'
+    jmeter 'org.slf4j:slf4j-api:1.7.36'
+
+    implementation 'com.google.code.gson:gson:2.13.2'
+
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    // JMeter 5.x supports Java 8.
+    options.release = 8
+    options.compilerArgs += ['-Xlint:all,-options,-serial,-classfile', '-Werror']
+}
+
+test {
+    useJUnitPlatform()
+}
+
+jar {
+    enabled = false
+}
+
+shadowJar {
+    // The JMeter Plugins catalog requires the same version in the file name and in the descriptor.
+    archiveClassifier = ''
+    relocate 'com.google.gson', 'com.perfstation.jmeter.shaded.gson'
+    exclude 'META-INF/maven/**', 'META-INF/proguard/**', 'META-INF/versions/**', 'com/google/errorprone/**'
+    from('../LICENSE') { into 'META-INF' }
+    manifest {
+        attributes 'Implementation-Title': 'PerfStation JMeter plugin', 'Implementation-Version': project.version
+    }
+}
+
+// Fails the build when the jar has a class that is not from the plugin.
+tasks.register('checkJar') {
+    def jarFile = tasks.named('shadowJar').flatMap { it.archiveFile }
+    inputs.file jarFile
+    doLast {
+        def foreign = new java.util.zip.ZipFile(jarFile.get().asFile).withCloseable { zip ->
+            zip.entries().collect { it.name }.findAll { it.endsWith('.class') && !it.startsWith('com/perfstation/jmeter/') }
+        }
+        if (foreign) {
+            throw new GradleException("The plugin jar has foreign classes: ${foreign.take(10)}")
+        }
+    }
+}
+
+assemble.dependsOn shadowJar
+check.dependsOn 'checkJar'
