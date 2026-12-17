@@ -49,6 +49,9 @@ final class FakePerfStation implements AutoCloseable {
     final Deque<Integer> startStatuses = new ArrayDeque<>();
     volatile int maxBatchSamples = Integer.MAX_VALUE;
     volatile String note;
+    volatile String status = "none";
+    /** The time that the listener needs for a batch. */
+    volatile long batchDelayMs;
     volatile boolean closeConnections;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
@@ -117,6 +120,7 @@ final class FakePerfStation implements AutoCloseable {
             item.addProperty("environment", "staging");
             item.addProperty("name", "changed during the test");
             item.addProperty("note", note);
+            item.addProperty("status", status);
             answer(exchange, 200, item.toString());
         } else {
             answer(exchange, 200, "");
@@ -129,6 +133,11 @@ final class FakePerfStation implements AutoCloseable {
 
     private void handleBatch(HttpExchange exchange, JsonObject body) throws IOException {
         int samples = body.getAsJsonArray("samples").size();
+        try {
+            Thread.sleep(batchDelayMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         int status = batchStatuses.isEmpty() ? 201 : batchStatuses.poll();
         if (samples > maxBatchSamples) {
             status = 413;

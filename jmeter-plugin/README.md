@@ -42,7 +42,7 @@ PerfStation: 50000 samples: 50000 stored, 0 not stored, 0 unknown. https://perfs
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| `perfstation.url` | Yes | The address of PerfStation, for example `https://perfstation.example.com`. |
+| `perfstation.url` | Yes | The address of PerfStation, for example `https://perfstation.example.com`. It must not have a user name or a password. |
 | `perfstation.project` | Yes | The name of an existing project. |
 | `perfstation.scenario` | Yes | The name of an existing scenario. |
 | `perfstation.environment` | Yes | The test environment, for example `staging`. |
@@ -78,6 +78,10 @@ Do not also upload the JTL file of the same test: PerfStation then has two test 
 **At the start.** If the plugin cannot create a test run, the test does not start. The reason is in
 the console and in `jmeter.log`. JMeter ends with exit code 0 in this case.
 
+A distributed test continues without a test run, because JMeter cannot stop it at this point: the
+controller would wait for the remote engines without end. The console shows this at the start and at
+the end. You can upload the JTL file of this test.
+
 **During the test.** The plugin sends samples from its own thread, so a slow PerfStation does not
 slow down the test. It keeps at most 100,000 samples in memory. When the memory is full, it does not
 send new samples and counts them as not stored.
@@ -90,14 +94,15 @@ when it is certain that PerfStation did not store it:
 | No connection, or HTTP 429 | Sends the batch again, with a longer pause after each attempt. |
 | HTTP 403: the ingestion token is not valid any more. It is valid for 24 hours. | Gets a new token for the same test run, and sends the batch again. |
 | HTTP 413: the request is too large | Divides the batch and sends the parts. |
-| No answer after the request, or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, before it sends the next batch. |
+| No answer after the request, or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, and sends one sample at a time until PerfStation gives a clear answer. |
 | HTTP 409: the test run is closed | Stops. Counts all other samples as not stored. |
 | A different answer | Counts the samples as not stored, and continues with the next batch. |
 
 **At the end.** The plugin sends all samples that are left. It stops when PerfStation stores nothing
 for 60 seconds. If not all samples are stored for certain, the plugin:
 
-- sets the test execution to `incomplete`. The run result cannot be **Passed** then.
+- sets the test execution to `incomplete`. The run result cannot be **Passed** then. If somebody else
+  already ended the test run as `failed`, the plugin keeps that value.
 - adds the numbers to the note of the test run, if the note has space for them.
 - writes the numbers to the console and to `jmeter.log`.
 
@@ -105,8 +110,10 @@ When all samples are stored, the plugin does not set the test execution, because
 the test was successful.
 
 **When somebody stops the JMeter process** (Ctrl+C, or a pipeline that is cancelled), the plugin has
-10 seconds to send the samples that are left, and to end the test run as `incomplete`. If the process
-ends immediately (for example `kill -9`), the test run stays in progress in PerfStation.
+10 seconds. It sends the samples that are left for at most 5 seconds, and then ends the test run as
+`incomplete`. It counts the samples that the test creates in this time as not stored. If the test
+already completed and PerfStation stored all samples, the plugin does not set `incomplete`. If the
+process ends immediately (for example `kill -9`), the test run stays in progress in PerfStation.
 
 ## Build
 

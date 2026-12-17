@@ -94,6 +94,8 @@ class SampleMapperTest {
         SampleResult withoutLabel = result();
         withoutLabel.setSampleLabel(" ");
         assertNull(mapper.map(withoutLabel));
+        withoutLabel.setSampleLabel("\u00a0\u2003\t\ufeff");
+        assertNull(mapper.map(withoutLabel));
 
         SampleResult withWrongTime = SampleResult.createTestSample(START, START + Integer.MAX_VALUE + 1L);
         withWrongTime.setSampleLabel("GET /health");
@@ -105,6 +107,9 @@ class SampleMapperTest {
         SampleMapper distributed = new SampleMapper(null);
         SampleResult result = result();
         result.setThreadName("10.0.0.5:1099-Users 1-1");
+        assertEquals("10.0.0.5:1099", distributed.map(result).hostname);
+
+        result.setThreadName("10.0.0.5:1099-api:80-Users 1-1");
         assertEquals("10.0.0.5:1099", distributed.map(result).hostname);
 
         result.setThreadName("Users 1-1");

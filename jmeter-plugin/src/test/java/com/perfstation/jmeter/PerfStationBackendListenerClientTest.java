@@ -24,7 +24,13 @@ class PerfStationBackendListenerClientTest {
     private static final String ITEMS = "/api/v1/projects/shop/scenarios/check%20out%2F1/items";
     private static final String ITEM = ITEMS + "/" + FakePerfStation.ITEM_ID;
 
-    private final PerfStationBackendListenerClient client = new PerfStationBackendListenerClient();
+    private boolean distributed;
+    private final PerfStationBackendListenerClient client = new PerfStationBackendListenerClient() {
+        @Override
+        boolean isStartedByLocalEngine() {
+            return !distributed;
+        }
+    };
     private final PrintStream standardOutput = System.out;
     private final ByteArrayOutputStream log = new ByteArrayOutputStream();
     private FakePerfStation server;
@@ -98,6 +104,7 @@ class PerfStationBackendListenerClientTest {
                 update.body.get("note").getAsString());
         assertEquals("changed during the test", update.body.get("name").getAsString());
         assertEquals("staging", update.body.get("environment").getAsString());
+        assertEquals("incomplete", update.body.get("status").getAsString());
         assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
     }
 
@@ -109,8 +116,34 @@ class PerfStationBackendListenerClientTest {
         sendSample("GET /health");
         client.teardownTest(context);
 
-        assertEquals(1, server.requests(ITEM).size());
+        FakePerfStation.Request update = server.requests(ITEM).get(1);
+        assertEquals(server.note, update.body.get("note").getAsString());
+        assertEquals("incomplete", update.body.get("status").getAsString());
         assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+    }
+
+    @Test
+    void keepsTheStatusFailed() throws Exception {
+        server.batchStatuses.add(409);
+        server.status = "failed";
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertFalse(server.requests(ITEM).get(1).body.has("status"));
+    }
+
+    @Test
+    void continuesADistributedTestWithoutARun() throws Exception {
+        distributed = true;
+        server.startStatuses.add(401);
+
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertEquals(1, server.requests.size());
+        assertTrue(log.toString().contains("THIS TEST HAS NO TEST RUN"));
     }
 
     @Test

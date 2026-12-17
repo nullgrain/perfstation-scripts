@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
@@ -139,7 +141,7 @@ class SampleSenderTest {
         sender.start();
 
         assertReport(sender.finish(LIMIT_MS), 200, 0, 500);
-        assertEquals(Arrays.asList(500, 200), batchSizes());
+        assertEquals(Arrays.asList(500, 1, 199), batchSizes());
     }
 
     @Test
@@ -149,8 +151,57 @@ class SampleSenderTest {
         sender.start();
 
         assertReport(sender.finish(10_000), 700, 0, 500);
-        assertEquals(Arrays.asList(500, 500, 200), batchSizes());
-        assertEquals(6, server.requests("/log-samples").size());
+        assertEquals(Arrays.asList(500, 1, 499, 200), batchSizes());
+        assertEquals(7, server.requests("/log-samples").size());
+    }
+
+    @Test
+    void risksOneSampleAtATimeWhenOnlyTheDatabaseIsNotAvailable() {
+        // The listener refuses a request without samples before it uses the database.
+        server.batchStatuses.addAll(Arrays.asList(500, 400, 500, 400, 500, 400));
+        add(1200);
+        sender.start();
+
+        assertReport(sender.finish(10_000), 698, 0, 502);
+        assertEquals(Arrays.asList(500, 1, 1, 1, 497, 200), batchSizes());
+    }
+
+    @Test
+    void endsInTimeWhenTheTestStillAddsSamples() throws Exception {
+        server.batchDelayMs = 50;
+        sender.start();
+        Thread load = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                add(1);
+                LockSupport.parkNanos(1_000_000);
+            }
+        });
+        load.start();
+        Thread.sleep(500);
+
+        sender.limitTime(5_000);
+        long start = System.nanoTime();
+        DeliveryReport report = sender.finish(60_000);
+
+        load.interrupt();
+        load.join();
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 3_000);
+        assertEquals(server.stored.size(), report.stored);
+        assertEquals(0, report.unknown);
+        assertTrue(report.notStored() > 0);
+    }
+
+    @Test
+    void endsInTimeWhenTheListenerIsSlow() {
+        server.batchDelayMs = 300;
+        add(10_000);
+        sender.start();
+        sender.limitTime(1_000);
+
+        DeliveryReport report = sender.finish(60_000);
+
+        assertTrue(report.stored > 0 && report.notStored() > 0, report.toString());
+        assertEquals(500, report.unknown);
     }
 
     @ParameterizedTest

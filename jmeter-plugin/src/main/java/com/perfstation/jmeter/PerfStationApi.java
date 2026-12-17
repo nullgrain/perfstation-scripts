@@ -45,6 +45,9 @@ class PerfStationApi implements Closeable {
 
     /** The note field of a test run in the PerfStation API. */
     static final int MAX_NOTE_LENGTH = 150;
+    /** The test did not complete, or the samples in PerfStation are not complete. */
+    static final String INCOMPLETE = "incomplete";
+    private static final String FAILED = "failed";
 
     private static final Logger log = LoggerFactory.getLogger(PerfStationApi.class);
     private static final Gson GSON = new Gson();
@@ -208,22 +211,26 @@ class PerfStationApi implements Closeable {
         callWithRetries(() -> jsonRequest(new HttpPost(itemUrl() + "/stop-async"), GSON.toJson(body)));
     }
 
-    /** Adds a text to the note of the test run. Returns false when the note has no space for it. */
-    boolean addNote(String text) throws IOException {
+    /**
+     * Sets the test execution, also of a test run that somebody else ended: {@link #stopRun} has no effect then.
+     * Adds a text to the note. Returns false when the note has no space for it.
+     */
+    boolean markIncomplete(String text) throws IOException {
         // The update replaces these fields, so send back the values that a user possibly changed during the test.
         JsonObject stored = parse(call(withApiToken(new HttpGet(itemUrl()))));
         String note = string(stored, "note");
         String newNote = note == null || note.isEmpty() ? text : note + " | " + text;
-        if (newNote.length() > MAX_NOTE_LENGTH) {
-            return false;
-        }
+        boolean hasSpace = newNote.length() <= MAX_NOTE_LENGTH;
         JsonObject update = new JsonObject();
         for (String field : new String[] {"environment", "hostname", "name"}) {
             update.add(field, stored.get(field));
         }
-        update.addProperty("note", newNote);
+        update.addProperty("note", hasSpace ? newNote : note);
+        if (!FAILED.equals(string(stored, "status"))) {
+            update.addProperty("status", INCOMPLETE);
+        }
         call(jsonRequest(new HttpPut(itemUrl()), GSON.toJson(update)));
-        return true;
+        return hasSpace;
     }
 
     @Override

@@ -72,7 +72,7 @@ class PluginConfigTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"perfstation.example.com", "ftp://perfstation.example.com", "https://", "https://a b",
-        "https://perfstation.example.com/?token=secret"})
+        "https://perfstation.example.com/?token=secret", "https://user:secret@perfstation.example.com"})
     void refusesAnAddressThatIsNotValid(String url) {
         parameters.put(PluginConfig.URL, url);
         assertFalse(assertThrows(IllegalArgumentException.class, this::config).getMessage().contains("secret"));

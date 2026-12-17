@@ -68,6 +68,10 @@ final class PluginConfig {
         try {
             URI uri = new URI(value);
             boolean http = "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
+            if (uri.getRawUserInfo() != null) {
+                // The plugin writes the address to the log and to the console.
+                throw new IllegalArgumentException("The parameter " + name + " must not have a user name or a password");
+            }
             if (http && uri.getHost() != null && uri.getQuery() == null && uri.getFragment() == null) {
                 return value.replaceAll("/+$", "");
             }

@@ -11,8 +11,11 @@ final class SampleMapper {
     static final int MAX_TEXT_LENGTH = 4096;
 
     private static final long MAX_TIMESTAMP = 8_640_000_000_000_000L;
+    /** The listener refuses a label that has only these characters. They are the white space of JavaScript. */
+    private static final Pattern BLANK = Pattern.compile(
+            "[\\t-\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*");
     /** In a distributed test, JMeter starts each thread name with the address of the remote engine. */
-    private static final Pattern REMOTE_ENGINE = Pattern.compile("^(\\S+:\\d+)-");
+    private static final Pattern REMOTE_ENGINE = Pattern.compile("^(\\S+?:\\d+)-");
 
     private final String localHostname;
 
@@ -64,7 +67,7 @@ final class SampleMapper {
             return null;
         }
         String stored = value.indexOf('\0') < 0 ? value : value.replace("\0", "");
-        return stored.trim().isEmpty() ? null : stored;
+        return BLANK.matcher(stored).matches() ? null : stored;
     }
 
     private static String shortText(String value) {

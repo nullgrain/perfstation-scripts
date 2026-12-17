@@ -42,11 +42,13 @@ final class SampleSender {
     private long notStorable;
     private long notBuffered;
 
-    /** Only the sender thread uses this field. */
-    private boolean lastResultUnknown;
+    /** The pause before the next batch. Not zero when the last result is unknown. Only the sender thread uses it. */
+    private long unknownPauseMs;
 
     private volatile long noProgressLimitNanos = Long.MAX_VALUE;
     private volatile long lastProgress;
+    /** Null when there is no limit. */
+    private volatile Long deadline;
     private volatile boolean stopped;
 
     SampleSender(PerfStationApi api, int batchSize, int bufferCapacity) {
@@ -65,8 +67,10 @@ final class SampleSender {
         received++;
         if (sample == null) {
             logSometimes(++notStorable, "they have no label or a time that is not valid");
-        } else if (stopped || !buffer.offer(sample)) {
-            logSometimes(++notBuffered, stopped ? "the transfer stopped" : "the buffer is full");
+        } else if (stopped || deadline != null) {
+            logSometimes(++notBuffered, "the transfer stopped");
+        } else if (!buffer.offer(sample)) {
+            logSometimes(++notBuffered, "the buffer is full");
         }
     }
 
@@ -84,17 +88,25 @@ final class SampleSender {
         noProgressLimitNanos = TimeUnit.MILLISECONDS.toNanos(noProgressLimitMs);
         finishing.countDown();
         try {
-            while (thread.isAlive() && !noProgress()) {
+            while (thread.isAlive() && !isTimeOver()) {
                 thread.join(POLL_MS);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        stopped = true;
         synchronized (this) {
+            stopped = true;
             // A batch can be on its way now. Without an answer, its result is unknown.
             return new DeliveryReport(received, stored, unknown + inFlight);
         }
+    }
+
+    /**
+     * For the end of the JVM, when the test threads possibly still run. New samples are not sent, because the buffer
+     * would not become empty. The transfer ends after the given time, also when the listener still stores samples.
+     */
+    void limitTime(long limitMs) {
+        deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limitMs);
     }
 
     private void run() {
@@ -135,21 +147,37 @@ final class SampleSender {
         }
     }
 
+    /**
+     * After an unknown result, sends one sample at a time until the listener gives a clear answer. The listener can
+     * be available while its database is not, and then each batch gets an unknown result.
+     */
     private void deliver(List<Sample> batch) throws InterruptedException {
+        int next = 0;
+        while (unknownPauseMs > 0 && next < batch.size() && !stopped) {
+            if (!waitForListener()) {
+                log.error("PerfStation is not available. {} samples are not stored", batch.size() - next);
+                return;
+            }
+            transfer(batch.subList(next, next + 1));
+            next++;
+        }
+        if (next < batch.size()) {
+            transfer(batch.subList(next, batch.size()));
+        }
+    }
+
+    private void transfer(List<Sample> batch) throws InterruptedException {
         byte[] body = api.encodeBatch(batch);
         if (body.length > MAX_BATCH_BYTES && batch.size() > 1) {
             deliverHalves(batch);
             return;
         }
-        if (lastResultUnknown && !waitForListener()) {
-            log.error("PerfStation is not available. {} samples are not stored", batch.size());
-            return;
-        }
         boolean newToken = false;
         long retryMs = FIRST_RETRY_MS;
-        while (!stopped) {
+        while (reserve(batch.size())) {
             Delivery delivery = send(body, batch.size());
-            lastResultUnknown = delivery == Delivery.UNKNOWN;
+            unknownPauseMs = delivery != Delivery.UNKNOWN ? 0
+                    : Math.min(Math.max(unknownPauseMs * 2, FIRST_RETRY_MS), MAX_RETRY_MS);
             if (delivery == Delivery.UNAUTHORIZED && !newToken) {
                 // The token is valid for 24 hours, so a long test needs a new one.
                 delivery = renewToken();
@@ -187,10 +215,16 @@ final class SampleSender {
         }
     }
 
-    private Delivery send(byte[] body, int samples) {
-        synchronized (this) {
-            inFlight = samples;
+    /** The final report must know each batch that is on its way. After the report, returns false. */
+    private synchronized boolean reserve(int samples) {
+        if (stopped) {
+            return false;
         }
+        inFlight = samples;
+        return true;
+    }
+
+    private Delivery send(byte[] body, int samples) {
         Delivery delivery = api.sendBatch(body);
         synchronized (this) {
             inFlight = 0;
@@ -214,7 +248,7 @@ final class SampleSender {
 
     /** Each batch that is sent during an outage can get an unknown result, so wait for the end of the outage. */
     private boolean waitForListener() throws InterruptedException {
-        long retryMs = FIRST_RETRY_MS;
+        long retryMs = unknownPauseMs;
         while (waitForRetry(retryMs)) {
             if (api.isListenerAvailable()) {
                 return true;
@@ -247,14 +281,16 @@ final class SampleSender {
         } else {
             finishing.await(retryMs, TimeUnit.MILLISECONDS);
         }
-        return !noProgress();
+        return !isTimeOver();
     }
 
     private boolean isFinishing() {
         return finishing.getCount() == 0;
     }
 
-    private boolean noProgress() {
-        return isFinishing() && System.nanoTime() - lastProgress > noProgressLimitNanos;
+    private boolean isTimeOver() {
+        Long end = deadline;
+        return end != null && System.nanoTime() - end > 0
+                || isFinishing() && System.nanoTime() - lastProgress > noProgressLimitNanos;
     }
 }

@@ -3,6 +3,9 @@ package com.perfstation.jmeter;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.jmeter.config.Arguments;
 import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.samplers.SampleResult;
@@ -17,15 +20,17 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
 
     private static final Logger log = LoggerFactory.getLogger(PerfStationBackendListenerClient.class);
     private static final long NO_PROGRESS_LIMIT_MS = 60_000;
-    private static final long SHUTDOWN_NO_PROGRESS_LIMIT_MS = 5_000;
     private static final long SHUTDOWN_LIMIT_MS = 10_000;
-    /** The test did not complete, or the samples in PerfStation are not complete. */
-    private static final String INCOMPLETE = "incomplete";
+    /** The other part of the shutdown time is for the request that ends the test run. */
+    private static final long SHUTDOWN_TRANSFER_LIMIT_MS = 5_000;
+    private static final String NO_TEST_RUN = "PerfStation: THIS TEST HAS NO TEST RUN IN PERFSTATION. ";
 
     private PerfStationApi api;
     private SampleMapper mapper;
     private SampleSender sender;
     private Thread shutdownHook;
+    private final AtomicBoolean finishStarted = new AtomicBoolean();
+    private final CountDownLatch finished = new CountDownLatch(1);
 
     @Override
     public Arguments getDefaultParameters() {
@@ -43,16 +48,22 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         return arguments;
     }
 
-    /** An exception from this method stops the test before the first sample. */
+    /**
+     * An exception from this method stops a local test before the first sample. In a distributed test, it stops the
+     * remote engines without a message to the controller: JMeter then never ends, and the engines refuse the next test.
+     */
     @Override
     public void setupTest(BackendListenerContext context) throws Exception {
         try {
             startRun(context);
         } catch (Exception e) {
-            // JMeter writes nothing to the console in this case, and its exit code is 0.
-            tellUser("PerfStation: the test did not start. " + e.getMessage());
             log.error("The PerfStation plugin cannot create a test run", e);
-            throw e;
+            if (isStartedByLocalEngine()) {
+                // JMeter writes nothing to the console in this case, and its exit code is 0.
+                tellUser("PerfStation: the test did not start. " + e.getMessage());
+                throw e;
+            }
+            tellUser(NO_TEST_RUN + "The distributed test continues. " + e.getMessage());
         }
     }
 
@@ -77,7 +88,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
      * In a distributed test, the threads are on other hosts, and a remote engine starts this listener through RMI.
      * JMeter does not give this information to a Backend Listener in a different way.
      */
-    private static boolean isStartedByLocalEngine() {
+    boolean isStartedByLocalEngine() {
         return Arrays.stream(Thread.currentThread().getStackTrace())
                 .anyMatch(frame -> frame.getClassName().equals(StandardJMeterEngine.class.getName()));
     }
@@ -89,6 +100,9 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     /** An exception from this method stops the JMeter worker and blocks the test threads. */
     @Override
     public void handleSampleResults(List<SampleResult> results, BackendListenerContext context) {
+        if (sender == null) {
+            return;
+        }
         for (SampleResult result : results) {
             Sample sample = null;
             try {
@@ -103,38 +117,57 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     @Override
     public void teardownTest(BackendListenerContext context) {
         if (sender == null) {
+            tellUser(NO_TEST_RUN + "The reason is in the JMeter log. You can upload the JTL file of this test.");
             return;
         }
+        finish(false);
         try {
             Runtime.getRuntime().removeShutdownHook(shutdownHook);
         } catch (IllegalStateException e) {
-            // The JVM stops now, and the hook ends the test run.
-            return;
+            log.debug("The JVM stops now", e);
         }
-        finish(NO_PROGRESS_LIMIT_MS, false);
     }
 
     /** Without this, the test run stays in progress when somebody stops the JMeter process during the test. */
     private void finishOnShutdown() {
-        Thread worker = new Thread(() -> finish(SHUTDOWN_NO_PROGRESS_LIMIT_MS, true), "perfstation-finish");
+        // This limit is also for a transfer that started at the end of the test.
+        sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
+        Thread worker = new Thread(() -> finish(true), "perfstation-finish");
         worker.setDaemon(true);
         worker.start();
         try {
-            worker.join(SHUTDOWN_LIMIT_MS);
+            finished.await(SHUTDOWN_LIMIT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private void finish(long noProgressLimitMs, boolean interrupted) {
-        DeliveryReport report = sender.finish(noProgressLimitMs);
+    /** The end of the test and the end of the JVM can be at the same time. Only the first call ends the test run. */
+    private void finish(boolean interrupted) {
+        if (!finishStarted.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            endRun(sender.finish(NO_PROGRESS_LIMIT_MS), interrupted);
+        } finally {
+            finished.countDown();
+        }
+    }
+
+    private void endRun(DeliveryReport report, boolean interrupted) {
         try {
             if (!report.isComplete()) {
                 log.error("The samples in PerfStation are not complete. {}", report);
-                addNote("JMeter plugin: " + report);
+            }
+            if (!report.isComplete() && !interrupted) {
+                markIncomplete(report);
             }
             // The plugin cannot know if a test that ended was successful, so it reports only a known problem.
-            api.stopRun(report.isComplete() && !interrupted ? null : INCOMPLETE);
+            api.stopRun(report.isComplete() && !interrupted ? null : PerfStationApi.INCOMPLETE);
+            if (!report.isComplete() && interrupted) {
+                // The time is short, so end the test run before the note.
+                markIncomplete(report);
+            }
             log.info("The test run ended. {}", report);
             tellUser("PerfStation: " + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". "
                     + api.runUrl());
@@ -151,13 +184,13 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
     }
 
-    private void addNote(String text) {
+    private void markIncomplete(DeliveryReport report) {
         try {
-            if (!api.addNote(text)) {
+            if (!api.markIncomplete("JMeter plugin: " + report)) {
                 log.warn("The note of the test run has no space for the number of missing samples");
             }
         } catch (IOException e) {
-            log.warn("The plugin cannot add a note to the test run: {}", e.toString());
+            log.warn("The plugin cannot mark the test run as incomplete: {}", e.toString());
         }
     }
 }
