@@ -112,9 +112,10 @@ the test was successful.
 
 **When somebody stops the JMeter process** (Ctrl+C, or a pipeline that is cancelled), the plugin has
 10 seconds. It sends the samples that are left for at most 5 seconds, and then ends the test run as
-`incomplete`, also when somebody set `failed` before. It counts the samples that the test creates in this time as not stored. If the test
-already completed and PerfStation stored all samples, the plugin does not set `incomplete`. If the
-process ends immediately (for example `kill -9`), the test run stays in progress in PerfStation.
+`incomplete`, also when somebody set `failed` before. It counts the samples that the test creates in
+this time as not stored. If the test already completed and PerfStation stored all samples, the
+plugin does not set `incomplete`. If the process ends immediately (for example `kill -9`), the test
+run stays in progress in PerfStation.
 
 ## Build
 

@@ -101,15 +101,24 @@ class SampleSenderTest {
 
     @Test
     void sendsABatchAgainWhenTheListenerWasNotAvailable() throws Exception {
-        int port = server.port();
-        server.close();
-        sender.start();
-        add(700);
-        Thread.sleep(1_500);
-        server = new FakePerfStation(port);
+        // The client has no open connection to this listener. A connection that the server closes at the same time as
+        // the client writes to it gives an unknown result.
+        FakePerfStation listener = new FakePerfStation();
+        listener.close();
+        try (PerfStationApi other = new PerfStationApi(
+                FakePerfStation.config(server.url(), PluginConfig.LISTENER_URL, listener.url()))) {
+            other.startRun();
+            sender = new SampleSender(other, 500, 10_000);
+            sender.start();
+            add(700);
+            Thread.sleep(700);
+            listener = new FakePerfStation(listener.port());
 
-        assertReport(sender.finish(10_000), 700, 0, 0);
-        assertEquals(labels(0, 700), server.stored);
+            assertReport(sender.finish(10_000), 700, 0, 0);
+            assertEquals(labels(0, 700), listener.stored);
+        } finally {
+            listener.close();
+        }
     }
 
     @Test
