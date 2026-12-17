@@ -1,0 +1,68 @@
+name: JMeter plugin release
+
+on:
+  push:
+    tags: ["jmeter-plugin-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: jmeter-plugin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The commit of the tag is not in main."
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#jmeter-plugin-v}"
+          jar="perfstation-jmeter-plugin-$version.jar"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$jar"
+          if ! jq -e --arg version "$version" --arg url "$url" \
+              '.versions[$version] | .downloadUrl == $url and (.changes | length > 0)' \
+              catalog/perfstation-jmeter-plugin.json; then
+            echo "::error::The catalog entry has no version $version with changes and the address $url."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "JAR=$jar" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: ./gradlew build
+      - name: Prepare the files
+        run: |
+          if [ ! -f "build/libs/$JAR" ]; then
+            echo "::error::The version in build.gradle is not $VERSION."
+            exit 1
+          fi
+          cd build/libs
+          sha256sum "$JAR" | tee "$JAR.sha256"
+          {
+            jq -r --arg version "$VERSION" '.versions[$version].changes' ../../catalog/perfstation-jmeter-plugin.json
+            echo
+            echo "Copy \`$JAR\` to \`lib/ext\` in the JMeter directory, and start JMeter again."
+            echo "See the [documentation]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/jmeter-plugin/README.md)."
+          } > notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # The repository also has tags of other products, so this release is not the latest one of the repository.
+        run: |
+          cd build/libs
+          gh release create "$GITHUB_REF_NAME" "$JAR" "$JAR.sha256" --verify-tag --latest=false \
+            --title "PerfStation JMeter plugin $VERSION" --notes-file notes.md

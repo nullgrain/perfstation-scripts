@@ -142,6 +142,21 @@ The directory [`catalog`](catalog/perfstation-jmeter-plugin.json) has a draft en
 [JMeter Plugins catalog](https://jmeter-plugins.org/wiki/SubmitYourPlugin/). The version in the
 entry, in the file name of the jar, and in `build.gradle` must be the same.
 
+## Release
+
+1. Set the new version in `build.gradle`.
+2. Add the version, its changes and its download address to the
+   [catalog entry](catalog/perfstation-jmeter-plugin.json), and merge the change to `main`.
+3. Push a tag for the commit in `main`:
+
+   ```sh
+   git tag jmeter-plugin-v0.1.0 origin/main
+   git push origin jmeter-plugin-v0.1.0
+   ```
+
+GitHub then builds the jar, runs the tests, and publishes a release with the jar and its SHA-256
+checksum. It publishes nothing when the versions are different or when the commit is not in `main`.
+
 ## License
 
 [Apache License 2.0](../LICENSE). The plugin is based on
