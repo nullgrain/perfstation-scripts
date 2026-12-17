@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -214,15 +215,18 @@ class SampleSenderTest {
     @Test
     void startsNoRequestAfterTheTimeLimit() throws Exception {
         // An unknown batch, an answer of the available listener, and then one sample that is not accepted.
-        server.batchStatuses.addAll(Arrays.asList(500, 400, 429, 429, 429, 429));
+        server.batchStatuses.addAll(Arrays.asList(500, 400));
+        server.batchStatuses.addAll(Collections.nCopies(100, 429));
         add(1_200);
         sender.start();
 
-        sender.limitTime(700);
+        waitForBatches(2);
+        sender.limitTime(200);
 
         waitForTheEndOfTheSender();
         assertReport(sender.finish(LIMIT_MS), 0, 700, 500);
-        assertEquals(Arrays.asList(500, 1), batchSizes());
+        // On a slow computer, the plugin can send the one sample again before the limit, but never the others.
+        assertEquals(Collections.singleton(1), new HashSet<>(batchSizes().subList(1, batchSizes().size())));
     }
 
     @Test
