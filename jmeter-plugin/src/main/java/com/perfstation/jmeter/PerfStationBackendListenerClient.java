@@ -7,7 +7,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.jmeter.config.Arguments;
+import javax.swing.JOptionPane;
+import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
 import org.apache.jmeter.engine.StandardJMeterEngine;
+import org.apache.jmeter.gui.GuiPackage;
 import org.apache.jmeter.samplers.SampleResult;
 import org.apache.jmeter.util.JMeterUtils;
 import org.apache.jmeter.visualizers.backend.AbstractBackendListenerClient;
@@ -65,7 +69,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             log.error("The PerfStation plugin cannot create a test run", e);
             if (isStartedByLocalEngine()) {
                 // JMeter writes nothing to the console in this case, and its exit code is 0.
-                tellUser("PerfStation: the test did not start. " + e.getMessage());
+                alertUser("PerfStation: the test did not start. " + e.getMessage());
                 throw e;
             }
             tellUser(NO_TEST_RUN + "The distributed test continues. " + e.getMessage());
@@ -101,6 +105,32 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
 
     private static void tellUser(String message) {
         System.out.println(message); // The console of a pipeline is often the only output that people read.
+    }
+
+    /** For a problem: a person who uses the JMeter window does not see the console. */
+    private void alertUser(String message) {
+        tellUser(message);
+        // At the end of the JVM, nobody can read the window.
+        if (!shuttingDown && hasWindow()) {
+            showInWindow(message);
+        }
+    }
+
+    /** False in a distributed test: the window is on the controller, and this listener runs on a remote engine. */
+    boolean hasWindow() {
+        return GuiPackage.getInstance() != null;
+    }
+
+    void showInWindow(String message) {
+        SwingUtilities.invokeLater(() -> {
+            JTextArea text = new JTextArea(message, 0, 60);
+            text.setLineWrap(true);
+            text.setWrapStyleWord(true);
+            text.setEditable(false);
+            text.setOpaque(false);
+            JOptionPane.showMessageDialog(GuiPackage.getInstance().getMainFrame(), text, "PerfStation",
+                    JOptionPane.ERROR_MESSAGE);
+        });
     }
 
     /** An exception from this method stops the JMeter worker and blocks the test threads. */
@@ -202,11 +232,16 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 markIncomplete(report);
             }
             log.info("The test run ended. {}", report);
-            tellUser("PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
-                    + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl());
+            String message = "PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
+                    + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl();
+            if (report.isComplete()) {
+                tellUser(message);
+            } else {
+                alertUser(message);
+            }
         } catch (IOException e) {
             log.error("The plugin cannot end the test run", e);
-            tellUser("PerfStation: the test run possibly stays in progress, because the request to end it failed. "
+            alertUser("PerfStation: the test run possibly stays in progress, because the request to end it failed. "
                     + report + ". " + api.runUrl());
         } finally {
             try {

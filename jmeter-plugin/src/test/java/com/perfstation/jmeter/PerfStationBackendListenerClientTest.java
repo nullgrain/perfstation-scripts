@@ -28,12 +28,24 @@ class PerfStationBackendListenerClientTest {
     private static final String ITEM = ITEMS + "/" + FakePerfStation.ITEM_ID;
 
     private boolean distributed;
+    private boolean window;
+    private final List<String> dialogs = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** The default is a test that does not stop in time. */
     private Runnable stopLocalTest = () -> { };
     private final PerfStationBackendListenerClient client = new PerfStationBackendListenerClient() {
         @Override
         boolean isStartedByLocalEngine() {
             return !distributed;
+        }
+
+        @Override
+        boolean hasWindow() {
+            return window;
+        }
+
+        @Override
+        void showInWindow(String message) {
+            dialogs.add(message);
         }
 
         @Override
@@ -292,6 +304,53 @@ class PerfStationBackendListenerClientTest {
 
         assertEquals(2, server.requests("/start-async").size());
         assertEquals(server.requests.get(0).body, server.requests.get(1).body);
+    }
+
+    @Test
+    void showsAStartErrorInTheWindow() throws Exception {
+        window = true;
+        server.startStatuses.add(401);
+
+        assertThrows(IOException.class, () -> client.setupTest(context));
+
+        assertEquals(1, dialogs.size());
+        assertTrue(dialogs.get(0).startsWith("PerfStation: the test did not start. "), dialogs.get(0));
+        assertTrue(dialogs.get(0).contains("HTTP 401"), dialogs.get(0));
+        assertFalse(dialogs.get(0).contains(FakePerfStation.API_TOKEN), dialogs.get(0));
+    }
+
+    @Test
+    void showsMissingSamplesInTheWindow() throws Exception {
+        window = true;
+        server.batchStatuses.add(500);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertEquals(1, dialogs.size());
+        assertTrue(dialogs.get(0).contains("THE SAMPLES ARE NOT COMPLETE. 1 samples: 0 stored"), dialogs.get(0));
+    }
+
+    @Test
+    void showsNoWindowForACompleteTest() throws Exception {
+        window = true;
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertEquals(Collections.emptyList(), dialogs);
+    }
+
+    @Test
+    void showsNoWindowAtTheEndOfTheJvm() throws Exception {
+        window = true;
+        server.batchStatuses.add(500);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.finishOnShutdown();
+
+        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+        assertEquals(Collections.emptyList(), dialogs);
     }
 
     @Test
