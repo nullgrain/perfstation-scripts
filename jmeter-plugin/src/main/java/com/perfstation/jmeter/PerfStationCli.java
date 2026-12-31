@@ -83,11 +83,12 @@ class PerfStationCli {
     private String savedUrl() throws IOException {
         JsonElement address = parse(run(Arrays.asList(config.cliPath, "--json", "config", "show"),
                 CHECK_LIMIT_SECONDS)).get("activeUrl");
-        if (address == null || !address.isJsonPrimitive()) {
+        String saved = address == null || !address.isJsonPrimitive() ? "" : address.getAsString().trim();
+        if (saved.isEmpty()) {
             throw new IOException("The PerfStation CLI has no server address. Enter the address in the PerfStation "
                     + "settings, or save it with the command: perfstation config set-url <address>");
         }
-        return address.getAsString();
+        return PluginConfig.baseUrl("The server address of the PerfStation CLI", saved);
     }
 
     private static boolean isReadableFile(String path) {
@@ -159,12 +160,16 @@ class PerfStationCli {
         return command(file, note).stream().map(part -> quote(part, windows)).collect(Collectors.joining(" "));
     }
 
-    /** On Windows, only double quotes have an effect in all shells, and a backslash is a usual character. */
+    /**
+     * On Windows, only double quotes have an effect in all shells. A backslash is a usual character there, but not
+     * before a double quote: a program then reads two of them as one.
+     */
     static String quote(String part, boolean windows) {
         if (part.matches(windows ? "[\\w@%+=:,./\\\\-]+" : "[\\w@%+=:,./-]+")) {
             return part;
         }
-        return windows ? '"' + part.replace("\"", "\\\"") + '"' : "'" + part.replace("'", "'\\''") + "'";
+        return windows ? '"' + part.replaceAll("(\\\\*)(\"|\\z)", "$1$1$2").replace("\"", "\\\"") + '"'
+                : "'" + part.replace("'", "'\\''") + "'";
     }
 
     private List<String> command(Path file, String note) {
@@ -189,6 +194,9 @@ class PerfStationCli {
     }
 
     private String run(List<String> command, int limitSeconds) throws IOException {
+        if (stopped) {
+            throw new IOException("JMeter stops now, so the plugin did not start the PerfStation CLI.");
+        }
         Path output = Files.createTempFile("perfstation-cli-", ".out");
         Path errors = Files.createTempFile("perfstation-cli-", ".err");
         try {
@@ -206,6 +214,7 @@ class PerfStationCli {
             }
             return read(output);
         } finally {
+            process = null;
             delete(output);
             delete(errors);
         }

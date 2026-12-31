@@ -23,8 +23,10 @@ final class UploadAfterTest {
     private final PluginConfig config;
     private final PerfStationCli cli;
     private final ResultsFile results;
+    /** These values do not change after {@link #close}, so the methods that read them after it need no lock. */
     private long missing;
     private IOException writeError;
+    private boolean closed;
 
     UploadAfterTest(PluginConfig config, PerfStationCli cli) throws IOException {
         this.config = config;
@@ -36,6 +38,10 @@ final class UploadAfterTest {
 
     /** @param sample null for a sample that PerfStation cannot store */
     synchronized void add(Sample sample) {
+        if (closed) {
+            // A test that somebody stopped can still create samples. They are not missing.
+            return;
+        }
         if (sample == null || writeError != null) {
             missing++;
             return;
@@ -55,8 +61,7 @@ final class UploadAfterTest {
             return incompleteFile();
         }
         if (results.samples() == 0) {
-            PerfStationCli.delete(results.path);
-            return new Outcome("The test has no samples, so the plugin did not upload a test run.", true);
+            return noSamples();
         }
         System.out.println("PerfStation: the upload of " + results.samples() + " samples starts.");
         try {
@@ -79,8 +84,16 @@ final class UploadAfterTest {
 
     /** At the end of the JVM, there is no time for an upload. */
     Outcome keepFile() {
-        return close() ? new Outcome("The plugin did not upload the results, because JMeter stops now. "
-                + uploadLater(), true) : incompleteFile();
+        if (!close()) {
+            return incompleteFile();
+        }
+        return results.samples() == 0 ? noSamples() : new Outcome(
+                "The plugin did not upload the results, because JMeter stops now. " + uploadLater(), true);
+    }
+
+    private Outcome noSamples() {
+        PerfStationCli.delete(results.path);
+        return new Outcome("The test has no samples, so the plugin did not upload a test run.", true);
     }
 
     private Outcome incompleteFile() {
@@ -100,6 +113,7 @@ final class UploadAfterTest {
     }
 
     private synchronized boolean close() {
+        closed = true;
         try {
             results.close();
         } catch (IOException e) {

@@ -411,6 +411,42 @@ class PerfStationBackendListenerClientTest {
 
     @Test
     @DisabledOnOs(OS.WINDOWS)
+    void deletesAFileWithoutSamplesWhenTheJvmStops(@TempDir Path directory) throws Exception {
+        stopLocalTest = () -> client.teardownTest(context);
+        sendAfterTheTest(directory);
+        client.setupTest(context);
+        Path file = Paths.get(log.toString().replaceAll("(?s).*The plugin writes the samples to (\\S+).*", "$1"));
+        assertTrue(Files.exists(file));
+        client.finishOnShutdown();
+
+        assertFalse(Files.exists(file));
+        assertTrue(log.toString().contains("PerfStation: The test has no samples"));
+        assertFalse(log.toString().contains("To upload them"));
+    }
+
+    /** JMeter can still create samples when the plugin already writes its message. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void doesNotCountASampleAfterTheEndAsMissing(@TempDir Path directory) throws Exception {
+        FakeCli script = new FakeCli(directory);
+        PluginConfig config = FakePerfStation.config(server.url(), PluginConfig.CLI_PATH, script.path.toString());
+        UploadAfterTest upload = new UploadAfterTest(config, new PerfStationCli(config));
+        Sample sample = new Sample();
+        sample.label = "GET /health";
+        upload.add(sample);
+        String message = upload.keepFile().message;
+        upload.add(null);
+        upload.add(sample);
+
+        assertEquals(message, upload.keepFile().message);
+        assertFalse(message.contains("missing"), message);
+        Path file = Paths.get(message.replaceAll("(?s).*The results are in the file (\\S+)\\. To upload.*", "$1"));
+        assertEquals(2, Files.readAllLines(file).size());
+        Files.delete(file);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
     void doesNotStartATestWithoutTheCli(@TempDir Path directory) throws Exception {
         Files.delete(sendAfterTheTest(directory).path);
         String message = refusedStart();

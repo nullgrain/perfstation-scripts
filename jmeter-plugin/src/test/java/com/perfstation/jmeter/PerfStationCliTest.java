@@ -38,6 +38,47 @@ class PerfStationCliTest {
         return new PerfStationCli(FakePerfStation.config("https://perfstation.example.com", all));
     }
 
+    private PerfStationCli cliWithoutAddress() {
+        return new PerfStationCli(FakePerfStation.config("", PluginConfig.CLI_PATH, script.path.toString(),
+                PluginConfig.SEND, "after-test"));
+    }
+
+    /** The address is also the start of the link to the test run. */
+    @Test
+    void usesTheSavedAddressWithoutASlashAtTheEnd() throws Exception {
+        script.saveUrl(" https://saved.example.com/perf// ");
+        PerfStationCli cli = cliWithoutAddress();
+        cli.check();
+
+        assertEquals("https://saved.example.com/perf", cli.url());
+        assertTrue(script.check().contains("--base-url=https://saved.example.com/perf "), script.check());
+    }
+
+    @Test
+    void refusesAWrongSavedAddress() throws Exception {
+        for (String missing : new String[] {null, "", " "}) {
+            script.saveUrl(missing);
+            String message = assertThrows(IOException.class, () -> cliWithoutAddress().check()).getMessage();
+            assertTrue(message.startsWith("The PerfStation CLI has no server address."), message);
+        }
+        for (String wrong : new String[] {"perfstation", "https://name:secret@saved.example.com"}) {
+            script.saveUrl(wrong);
+            String message = assertThrows(IllegalArgumentException.class, () -> cliWithoutAddress().check()).getMessage();
+            assertTrue(message.startsWith("The server address of the PerfStation CLI must"), message);
+            assertFalse(message.contains("secret"), message);
+        }
+    }
+
+    @Test
+    void doesNotStartTheCliAtTheEndOfTheJvm() {
+        PerfStationCli cli = cli();
+        cli.stop();
+
+        assertEquals("JMeter stops now, so the plugin did not start the PerfStation CLI.",
+                assertThrows(IOException.class, () -> cli.upload(results, null)).getMessage());
+        assertFalse(script.uploaded());
+    }
+
     @Test
     void uploadsTheFile() throws Exception {
         Path certificate = Files.createFile(directory.resolve("ca.pem"));
@@ -143,13 +184,16 @@ class PerfStationCliTest {
         assertEquals("--file=C:\\Temp\\a.csv", PerfStationCli.quote("--file=C:\\Temp\\a.csv", true));
         assertEquals("\"--scenario=check out\"", PerfStationCli.quote("--scenario=check out", true));
         assertEquals("\"say \\\"yes\\\"\"", PerfStationCli.quote("say \"yes\"", true));
+        assertEquals("\"--note=in C:\\my results\\\\\"", PerfStationCli.quote("--note=in C:\\my results\\", true));
+        assertEquals("\"a \\\\\\\"b\"", PerfStationCli.quote("a \\\"b", true));
     }
 
     /** A terminal sends Ctrl+C also to the CLI, so the CLI can end before JMeter. */
     @Test
     void explainsAStoppedUpload() throws Exception {
-        for (String signal : new String[] {"INT", "TERM"}) {
-            script.answer("kill -" + signal + " $$; sleep 5");
+        // A build in the background can ignore the signal of Ctrl+C, so the script uses the exit code.
+        for (String end : new String[] {"exit 130", "kill -TERM $$; sleep 5"}) {
+            script.answer(end);
             String message = assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage();
             assertTrue(message.startsWith("Somebody stopped the upload. PerfStation possibly has the test run"), message);
         }

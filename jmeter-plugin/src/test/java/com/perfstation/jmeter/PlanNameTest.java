@@ -47,6 +47,15 @@ class PlanNameTest {
         assertNull(PlanName.read(directory.resolve("missing.jmx")));
     }
 
+    /** A test plan can be from a different person. It must not read other files. */
+    @Test
+    void doesNotReadAnExternalEntity() throws Exception {
+        Path secret = Files.write(directory.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+        String name = PlanName.read(plan("<!DOCTYPE a [<!ENTITY e SYSTEM \"" + secret.toUri() + "\">]>"
+                + "<jmeterTestPlan>&e;<TestPlan testname=\"Checkout\"/></jmeterTestPlan>"));
+        assertTrue(name == null || name.equals("Checkout"), name);
+    }
+
     @Test
     void refusesANameThatCannotBeAScenario() {
         assertNull(PlanName.findProblem("Checkout"));

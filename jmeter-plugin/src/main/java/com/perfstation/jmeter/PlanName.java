@@ -41,15 +41,25 @@ final class PlanName {
     static String read(Path file) {
         XMLInputFactory factory = XMLInputFactory.newInstance();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
         try (InputStream input = Files.newInputStream(file)) {
             XMLStreamReader xml = factory.createXMLStreamReader(input);
-            while (xml.hasNext()) {
-                if (xml.next() == XMLStreamReader.START_ELEMENT && xml.getLocalName().equals("TestPlan")) {
-                    return xml.getAttributeValue(null, "testname");
-                }
+            try {
+                return read(xml);
+            } finally {
+                xml.close();
             }
         } catch (IOException | XMLStreamException e) {
             log.warn("The plugin cannot read the name of the test plan from {}: {}", file, e.toString());
+        }
+        return null;
+    }
+
+    private static String read(XMLStreamReader xml) throws XMLStreamException {
+        while (xml.hasNext()) {
+            if (xml.next() == XMLStreamReader.START_ELEMENT && xml.getLocalName().equals("TestPlan")) {
+                return xml.getAttributeValue(null, "testname");
+            }
         }
         return null;
     }
