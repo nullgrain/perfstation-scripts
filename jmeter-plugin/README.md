@@ -2,7 +2,8 @@
 
 A JMeter Backend Listener that sends the samples of a running test to
 [PerfStation](https://perfstation.com). It creates a test run, sends the samples in batches
-during the test, and ends the test run. You do not need to upload a JTL file.
+during the test, and ends the test run. You do not need to upload a JTL file. The plugin can also
+save the samples to a file and [upload it after the test](#send-the-results-after-the-test).
 
 ## Requirements
 
@@ -21,18 +22,76 @@ In a distributed test, only the controller needs the plugin and the API token.
 
 ## Use
 
+### With the settings window
+
+1. Click the PerfStation icon in the toolbar, next to the Help icon. The settings are also in the menu
+   **Options > PerfStation…**.
+2. Enter the project and the environment. Both are required.
+3. Enter the scenario, or select **Use the test plan name**. The scenario is then the name of the test
+   plan at the start of each test. If you change the name of the test plan, the results go to a
+   different scenario.
+4. Enter the server address and the API token. To send the results
+   [after the test](#send-the-results-after-the-test), you can leave them empty and use the settings of the CLI.
+5. In **Send the results**, select **During the test** or **After the test, with the PerfStation CLI**,
+   and click **OK**.
+6. Save the test plan and start the test.
+
+![The PerfStation settings in the JMeter window](docs/settings-window.png)
+
+The plugin adds a Backend Listener with the name **PerfStation** to the test plan. With **Do not send**,
+the plugin disables this listener, but does not delete it.
+
+| Settings | Where the plugin saves them |
+| --- | --- |
+| Project, scenario, environment | In the test plan, as the user-defined variables `perfstation.project`, `perfstation.scenario` and `perfstation.environment`. |
+| Server address, listener address, API token, CA certificate, CLI path | On this computer, in the file `user.properties` in the `bin` directory of JMeter. They are not in the test plan. |
+
+- The CLI path is the name or the full path of the PerfStation CLI. It is necessary only to send the
+  results after the test. The JMeter property is `perfstation.cliPath`, and other plugins can read it.
+- The token in `user.properties` is plain text. On a computer that other people use, leave the field
+  empty, and use the environment variable `PERFSTATION_API_TOKEN`.
+- JMeter uses the same settings without a window. A JMeter property from the
+  [command line](#command-line) has priority over the test plan.
+- The listener address is the address of the PerfStation service that receives the samples during the
+  test. Enter it only if it is different from the server address, for example `http://localhost:6000`.
+- The version of the system under test, the note and the batch size are not in the window. Set them in
+  the Backend Listener **PerfStation** of the test plan, or on the command line.
+- If the test plan already has a PerfStation listener, the plugin uses it. The address, the token and
+  the certificate of that listener stay in the listener. Values with an expression, for example
+  `${__P(environment,staging)}`, do not change: edit them in the listener.
+- If the server address is in the listener, the plugin saves the listener address, the token and the
+  certificate there too, because the settings in `user.properties` can be for a different server. The
+  token is then plain text in the test plan. To prevent this, leave the field empty, and use the
+  environment variable `PERFSTATION_API_TOKEN`.
+- You can enter a JMeter property as the project, the scenario or the environment, for example
+  `${__P(environment)}`. A variable of the test plan, for example `${host}`, is not possible: JMeter does
+  not replace it there.
+- The plugin saves only the fields that you change. Thus a value from the command line does not go to
+  `user.properties`.
+
+### With a Backend Listener
+
 1. Put the API token in an environment variable, and start JMeter from the same terminal:
 
    ```sh
    export PERFSTATION_API_TOKEN='your-token-from-a-secure-secret-store'
    ```
 
-2. Add **Listener > Backend Listener** to the test plan. Use only one for each test.
+2. Add **Listener > Backend Listener** to the test plan. Use only one PerfStation listener for each test.
+   Give it a name that no other Backend Listener of the test plan has, for example **PerfStation**.
 3. In **Backend Listener implementation**, select
    `com.perfstation.jmeter.PerfStationBackendListenerClient`.
 4. Set the parameters and start the test.
 
 ![The PerfStation Backend Listener in the JMeter window](docs/jmeter-window.png)
+
+The name is important, because JMeter uses only the first of the Backend Listeners with the same name
+and gives it the samples of all of them:
+
+- If the PerfStation listener is the first, PerfStation gets each sample more than one time. The console
+  and `jmeter.log` then show a warning.
+- If the other listener is the first, for example a Graphite listener, PerfStation gets nothing. The
+  plugin cannot show a warning, because JMeter does not start it.
 
 The address of the test run is in `jmeter.log`. At the end of the test, JMeter also writes it to
 the console, together with the number of stored samples:
@@ -44,20 +103,83 @@ PerfStation: 50000 samples: 50000 stored, 0 not stored, 0 unknown. https://perfs
 In the JMeter window, the plugin also shows a message when the test did not start or when
 PerfStation did not store all samples.
 
+### Send the results after the test
+
+Use this when the computer cannot connect to PerfStation during the test, or when you do not want
+network traffic to PerfStation during the test. It needs the
+[PerfStation CLI](https://perfstation.com/docs/cli-and-automation) on the computer that runs JMeter. In
+a distributed test, this is the controller.
+
+1. During the test, the plugin writes the samples to its own CSV file in the directory for temporary
+   files. It does not use the files of other listeners, because they can have different columns or the
+   samples of older tests.
+2. At the end of the test, the plugin starts `perfstation publish` with this file, and waits until the
+   upload ends. It does not wait for the analysis.
+3. After the upload, the plugin deletes the file. If the upload fails, the file stays. The console,
+   `jmeter.log` and a message in the JMeter window then show its path and the command to upload it.
+   Upload or copy the file soon, because the operating system can delete temporary files.
+
+There are two cases without a command:
+
+- The plugin could not write all samples, for example because the disk is full. The plugin does not
+  upload the file, because it is not complete. The message shows its path.
+- The test has no samples. The plugin deletes the file and does not create a test run.
+
+The server address and the API token can be empty in the settings:
+
+- Without an address, the CLI uses its own address, for example from `perfstation config set-url`.
+- Without a token, the plugin uses the environment variable `PERFSTATION_API_TOKEN`, and then
+  `PERFSTATION_CLI_API_TOKEN`. The CLI does not save a token. Start JMeter from a terminal that has the
+  variable.
+
+Before the test, the plugin examines the settings with `perfstation publish --dry-run`. The test does not
+start if the CLI does not start, if it has no address, or if it does not accept a value, for example a
+note that is too long. This does not connect to PerfStation, so the plugin finds a wrong token or a
+missing scenario only after the test.
+
+If somebody stops the JMeter process during the test, the plugin does not upload the file, but keeps it.
+If somebody stops the process during the upload, the plugin waits 4 seconds and then stops the upload.
+Ctrl+C in a terminal stops the upload immediately, because the terminal also stops the CLI. In both cases,
+the plugin keeps the file and shows the command. PerfStation possibly has the test run already, but the
+command does not create a second one.
+
+### Command line
+
+Each [parameter](#parameters) is also a JMeter property. Thus the same test plan can run with other
+values, for example in a pipeline:
+
+```sh
+export PERFSTATION_API_TOKEN='your-token-from-a-secure-secret-store'
+jmeter -n -t checkout.jmx \
+  -Jperfstation.environment=nightly \
+  -Jperfstation.sut.version="$SUT_COMMIT" \
+  -Jperfstation.send=after-test
+```
+
+This needs an enabled PerfStation listener in the test plan. If somebody typed a value in the listener,
+that value has priority over the property.
+
 ## Parameters
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| `perfstation.url` | Yes | The address of PerfStation, for example `https://perfstation.example.com`. It must not have a user name or a password. |
+| `perfstation.url` | Yes, except with `after-test` | The address of PerfStation, for example `https://perfstation.example.com`. It must not have a user name or a password. |
 | `perfstation.project` | Yes | The name of an existing project. |
-| `perfstation.scenario` | Yes | The name of an existing scenario. |
+| `perfstation.scenario` | No | The name of an existing scenario. Without it, the plugin uses the name of the test plan, but not the default name **Test Plan**. |
 | `perfstation.environment` | Yes | The test environment, for example `staging`. |
 | `perfstation.api.token` | No | The API token. Use the environment variable `PERFSTATION_API_TOKEN` instead: JMeter saves this parameter in the test plan. |
+| `perfstation.send` | No | `during-test` or `after-test`. The default is `during-test`. |
 | `perfstation.sut.version` | No | The version of the system under test. |
 | `perfstation.note` | No | A note for the test run, at most 150 characters. |
 | `perfstation.ca.cert` | No | A PEM file with the CA or the self-signed certificate of PerfStation. Without it, the plugin uses the trust store of Java. |
 | `perfstation.listener.url` | No | The address of the PerfStation listener, if it is different from `perfstation.url`. |
 | `perfstation.batch.size` | No | The number of samples in one request, from 1 to 500. The default is 500. |
+
+For an empty parameter, the plugin uses the JMeter property with the same name, for example
+`perfstation.environment`. There is one exception: if the listener has its own server address, and it is
+different from the property `perfstation.url`, the plugin does not use the properties
+`perfstation.api.token`, `perfstation.ca.cert` and `perfstation.listener.url`. They are possibly for a
+different server. `jmeter.log` then has a warning.
 
 You can use JMeter properties in the values, for example `${__P(environment,staging)}`. Do not give
 the API token with `-J`: JMeter writes these properties to `jmeter.log`.
@@ -67,10 +189,17 @@ For the installation from the quick start guide, set `perfstation.ca.cert` to th
 
 ## What the plugin sends
 
-The plugin sends the same samples as the JTL file in CSV format: one for each sampler and for each
-transaction. It does not send sub-results, response data, headers or URLs. From the URL, it sends
+The plugin sends one sample for each sampler and for each transaction. It does not send the sub-results
+of a sampler, for example redirects, and no response data, headers or URLs. From the URL, it sends
 only the host name.
 
+- With **Transaction Controllers**, the two ways to send the results give different numbers. In an
+  uploaded file, PerfStation can find the requests of a transaction, and then counts only the requests in
+  the numbers of the full test run. For results that the plugin sends during the test, it counts the
+  transactions and their requests together.
+- With **Generate parent sample** in a Transaction Controller, JMeter gives the plugin only the
+  transaction, and the requests are its sub-results. After the test, the plugin uploads the transaction
+  and its requests. During the test, it sends only the transaction.
 - PerfStation cannot store a number above 2,147,483,647. The plugin omits such a value.
 - The plugin shortens a response message and an assertion message to 4,096 characters.
 - PerfStation cannot store a sample without a label. The plugin counts it as not stored.
@@ -80,14 +209,34 @@ only the host name.
 
 Do not also upload the JTL file of the same test: PerfStation then has two test runs.
 
+## The last test run
+
+At the end of a test, the plugin sets these JMeter properties. Other plugins and scripts in the same
+JMeter process can use them, for example to show the result.
+
+| Property | Value |
+| --- | --- |
+| `perfstation.last.run.id` | The ID of the test run. |
+| `perfstation.last.run.project` | The project of the test run. |
+| `perfstation.last.run.scenario` | The scenario of the test run. |
+| `perfstation.last.run.test.start` | The value of the JMeter property `TESTSTART.MS` for this test. |
+
+The plugin removes the properties at the start of a test with a PerfStation listener. A test without
+the listener does not change them. Thus compare `perfstation.last.run.test.start` with `TESTSTART.MS`:
+if the values are different, the test run is not from the last test.
+
 ## Errors
 
-**At the start.** If the plugin cannot create a test run, the test does not start. The reason is in
-the console and in `jmeter.log`. JMeter ends with exit code 0 in this case.
+This section is about results that the plugin sends during the test.
+
+**At the start.** If the plugin cannot create a test run, the plugin stops the test before the first
+sample. The reason is in the console and in `jmeter.log`, and the JMeter window shows a message. JMeter
+ends its other listeners in the usual way, so their result files have no samples. Its exit code is 0 in
+this case.
 
 A distributed test continues without a test run, because JMeter cannot stop it at this point: the
 controller would wait for the remote engines without end. The console shows this at the start and at
-the end. You can upload the JTL file of this test.
+the end, and the JMeter window shows it at the start. You can upload the JTL file of this test.
 
 **During the test.** The plugin sends samples from its own thread, so a slow PerfStation does not
 slow down the test. It keeps at most 100,000 samples in memory. When the memory is full, it does not

@@ -1,8 +1,11 @@
 package com.perfstation.jmeter;
 
 import java.io.IOException;
+import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -10,7 +13,10 @@ import org.apache.jmeter.config.Arguments;
 import javax.swing.JOptionPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
+import org.apache.jmeter.control.TransactionController;
 import org.apache.jmeter.engine.StandardJMeterEngine;
+import org.apache.jmeter.engine.util.CompoundVariable;
+import org.apache.jmeter.functions.InvalidVariableException;
 import org.apache.jmeter.gui.GuiPackage;
 import org.apache.jmeter.samplers.SampleResult;
 import org.apache.jmeter.util.JMeterUtils;
@@ -28,13 +34,26 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     private static final long SHUTDOWN_TEST_LIMIT_MS = 4_000;
     private static final long SHUTDOWN_TRANSFER_LIMIT_MS = 4_000;
     private static final long SHUTDOWN_END_RUN_LIMIT_MS = 2_000;
+    /** Much longer than JMeter needs to stop its engine. */
+    private static final long CANCEL_PAUSE_MS = 500;
+    private static final int MESSAGE_COLUMNS = 60;
+    /** JMeter adds the copies of a sample directly one after the other, so the first samples are sufficient. */
+    private static final int MAX_CHECKED_SAMPLES = 1_000;
     private static final String NO_TEST_RUN = "PerfStation: THIS TEST HAS NO TEST RUN IN PERFSTATION. ";
 
+    private PluginConfig config;
     private PerfStationApi api;
     private SampleMapper mapper;
+    /** Null when the plugin sends the samples after the test. */
     private SampleSender sender;
+    /** Null when the plugin sends the samples during the test. */
+    private UploadAfterTest upload;
     private Thread shutdownHook;
     private boolean localEngine;
+    /** The user already has the message that the test did not start. */
+    private boolean cancelled;
+    /** Null after the check. It does not keep the samples, because they can have large responses. */
+    private Set<String> checkedSamples = new HashSet<>();
     private final AtomicBoolean finishStarted = new AtomicBoolean();
     private final CountDownLatch testEnded = new CountDownLatch(1);
     private final CountDownLatch finished = new CountDownLatch(1);
@@ -49,35 +68,66 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         arguments.addArgument(PluginConfig.SCENARIO, "");
         arguments.addArgument(PluginConfig.ENVIRONMENT, "");
         arguments.addArgument(PluginConfig.API_TOKEN, "");
+        arguments.addArgument(PluginConfig.SEND, "");
         arguments.addArgument(PluginConfig.SUT_VERSION, "");
         arguments.addArgument(PluginConfig.NOTE, "");
         arguments.addArgument(PluginConfig.CA_CERT, "");
         arguments.addArgument(PluginConfig.LISTENER_URL, "");
-        arguments.addArgument(PluginConfig.BATCH_SIZE, String.valueOf(PluginConfig.MAX_BATCH_SIZE));
+        arguments.addArgument(PluginConfig.BATCH_SIZE, "");
         return arguments;
     }
 
     /**
-     * An exception from this method stops a local test before the first sample. In a distributed test, it stops the
-     * remote engines without a message to the controller: JMeter then never ends, and the engines refuse the next test.
+     * This method does not throw an exception, because JMeter then does not end the listeners that it already started:
+     * their files stay open, and the next test in the same window writes incomplete files. In a distributed test, an
+     * exception stops the remote engines without a message to the controller: JMeter then never ends, and the engines
+     * refuse the next test.
      */
     @Override
     public void setupTest(BackendListenerContext context) throws Exception {
+        LastRun.clear();
         try {
             startRun(context);
         } catch (Exception e) {
             log.error("The PerfStation plugin cannot create a test run", e);
             if (isStartedByLocalEngine()) {
-                // JMeter writes nothing to the console in this case, and its exit code is 0.
-                alertUser("PerfStation: the test did not start. " + e.getMessage());
-                throw e;
+                // The exit code of JMeter is 0 in this case.
+                cancelled = true;
+                alertUser("PerfStation: the test did not start. " + reason(e));
+                cancelLocalTest();
+                return;
             }
-            tellUser(NO_TEST_RUN + "The distributed test continues. " + e.getMessage());
+            alertUser(NO_TEST_RUN + "The distributed test continues. " + reason(e));
         }
     }
 
+    private static String reason(Exception e) {
+        // The message of this exception is only the name of the host.
+        return e instanceof UnknownHostException ? "The computer cannot find the server " + e.getMessage()
+                : e.getMessage();
+    }
+
+    /** The test ends without a sample, and JMeter ends all its listeners in the usual way. */
+    void cancelLocalTest() throws InterruptedException {
+        StandardJMeterEngine.stopEngine();
+        // The engine stops in a different thread. Without the pause, the first thread group possibly starts.
+        Thread.sleep(CANCEL_PAUSE_MS);
+    }
+
     private void startRun(BackendListenerContext context) throws Exception {
-        PluginConfig config = new PluginConfig(context::getParameter, System::getenv);
+        config = new PluginConfig(name -> setting(context, name), System::getenv);
+        localEngine = isStartedByLocalEngine();
+        mapper = new SampleMapper(localEngine ? JMeterUtils.getLocalHostName() : null);
+        if (config.sendMode == SendMode.AFTER_TEST) {
+            upload = new UploadAfterTest(config, new PerfStationCli(config));
+        } else {
+            startSending();
+        }
+        shutdownHook = new Thread(this::finishOnShutdown, "perfstation-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+    }
+
+    private void startSending() throws Exception {
         api = new PerfStationApi(config);
         try {
             api.startRun();
@@ -85,13 +135,61 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             api.close();
             throw e;
         }
-        localEngine = isStartedByLocalEngine();
-        mapper = new SampleMapper(localEngine ? JMeterUtils.getLocalHostName() : null);
         sender = new SampleSender(api, config.batchSize, SampleSender.BUFFER_CAPACITY);
         sender.start();
-        shutdownHook = new Thread(this::finishOnShutdown, "perfstation-shutdown");
-        Runtime.getRuntime().addShutdownHook(shutdownHook);
         log.info("PerfStation test run: {}", api.runUrl());
+    }
+
+    /** For an empty parameter, the listener uses the JMeter property with the same name, for example the API token. */
+    private String setting(BackendListenerContext context, String name) {
+        String value = parameter(context, name);
+        if (value.isEmpty()) {
+            value = JMeterUtils.getPropDefault(name, "").trim();
+            if (!value.isEmpty() && !UserSettings.isForServer(name, parameter(context, PluginConfig.URL))) {
+                log.warn("The plugin does not use the JMeter property {}, because the PerfStation listener has a "
+                        + "different server address than the JMeter property {}", name, PluginConfig.URL);
+                value = "";
+            }
+        }
+        return PlanSettings.isInPlan(name) ? planSetting(name, value) : value;
+    }
+
+    private String planSetting(String name, String value) {
+        String replaced = value.contains("${__") ? evaluate(value).trim() : value;
+        if (PlanSettings.isExpression(replaced)) {
+            String message = "JMeter did not replace the expression in the parameter " + name + ": " + replaced;
+            log.warn(message);
+            alertUser("PerfStation: " + message);
+        }
+        return replaced.isEmpty() && PluginConfig.SCENARIO.equals(name) ? planName() : replaced;
+    }
+
+    /** Returns an empty text for a parameter without a value. */
+    private static String parameter(BackendListenerContext context, String name) {
+        String value = context.getParameter(name, "").trim();
+        // JMeter does not replace a variable that somebody removed from the test plan.
+        return value.equals("${" + name + "}") ? "" : value;
+    }
+
+    /** In a distributed test, JMeter does not evaluate the functions in the user-defined variables of the test plan. */
+    private static String evaluate(String expression) {
+        try {
+            CompoundVariable function = new CompoundVariable();
+            function.setParameters(expression);
+            return function.execute();
+        } catch (InvalidVariableException | RuntimeException e) {
+            log.warn("JMeter cannot evaluate {}: {}", expression, e.toString());
+            return expression;
+        }
+    }
+
+    private static String planName() {
+        String name = PlanName.find();
+        String problem = name == null ? null : PlanName.findProblem(name);
+        if (problem != null) {
+            throw new IllegalArgumentException(problem);
+        }
+        return name;
     }
 
     /**
@@ -116,43 +214,103 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
     }
 
-    /** False in a distributed test: the window is on the controller, and this listener runs on a remote engine. */
+    /** In a distributed test, this listener runs on the controller, so it can use the window too. */
     boolean hasWindow() {
         return GuiPackage.getInstance() != null;
     }
 
     void showInWindow(String message) {
         SwingUtilities.invokeLater(() -> {
-            JTextArea text = new JTextArea(message, 0, 60);
-            text.setLineWrap(true);
-            text.setWrapStyleWord(true);
-            text.setEditable(false);
-            text.setOpaque(false);
-            JOptionPane.showMessageDialog(GuiPackage.getInstance().getMainFrame(), text, "PerfStation",
+            JOptionPane.showMessageDialog(GuiPackage.getInstance().getMainFrame(), messageText(message), "PerfStation",
                     JOptionPane.ERROR_MESSAGE);
         });
+    }
+
+    static JTextArea messageText(String message) {
+        JTextArea text = new JTextArea(message, 0, MESSAGE_COLUMNS);
+        text.setLineWrap(true);
+        text.setWrapStyleWord(true);
+        text.setEditable(false);
+        text.setOpaque(false);
+        // Swing knows the number of lines only when the text has a width. Without it, the window is too small.
+        text.setSize(text.getPreferredSize().width, Short.MAX_VALUE);
+        return text;
     }
 
     /** An exception from this method stops the JMeter worker and blocks the test threads. */
     @Override
     public void handleSampleResults(List<SampleResult> results, BackendListenerContext context) {
-        if (sender == null) {
+        if (sender == null && upload == null) {
             return;
         }
         for (SampleResult result : results) {
-            Sample sample = null;
-            try {
-                sample = mapper.map(result);
-            } catch (RuntimeException e) {
-                log.error("The plugin cannot read a sample", e);
+            findSecondCopy(result);
+            if (upload == null) {
+                sender.add(map(result));
+            } else {
+                addToUpload(result);
             }
-            sender.add(sample);
+        }
+    }
+
+    /**
+     * With "Generate parent sample", JMeter gives the requests of a transaction only as its sub-results. In a file,
+     * PerfStation finds the requests of a transaction, so it does not count them two times. For samples that it
+     * receives during the test, it cannot do this.
+     */
+    private void addToUpload(SampleResult result) {
+        upload.add(map(result));
+        if (TransactionController.isFromTransactionController(result) || isInterruptedTransaction(result)) {
+            for (SampleResult request : result.getSubResults()) {
+                addToUpload(request);
+            }
+        }
+    }
+
+    /** When a test ends during a transaction, JMeter gives the transaction without its message. */
+    private static boolean isInterruptedTransaction(SampleResult result) {
+        return isEmpty(result.getResponseMessage()) && result.getURL() == null && isEmpty(result.getDataType());
+    }
+
+    private static boolean isEmpty(String text) {
+        return text == null || text.isEmpty();
+    }
+
+    /** Returns null for a sample that PerfStation cannot store. */
+    private Sample map(SampleResult result) {
+        try {
+            return mapper.map(result);
+        } catch (RuntimeException e) {
+            log.error("The plugin cannot read a sample", e);
+            return null;
+        }
+    }
+
+    /** All Backend Listeners with the same name share one queue, and each of them adds each sample to it. */
+    private void findSecondCopy(SampleResult result) {
+        if (checkedSamples == null) {
+            return;
+        }
+        boolean isNew = checkedSamples.add(System.identityHashCode(result) + " " + result.getTimeStamp() + " "
+                + result.getThreadName());
+        if (!isNew) {
+            String message = "The test plan has more than one Backend Listener with the same name. JMeter gives each "
+                    + "sample to the PerfStation plugin more than one time, so the numbers in PerfStation are too "
+                    + "high. Give each Backend Listener its own name.";
+            log.warn(message);
+            tellUser("PerfStation: " + message);
+        }
+        if (!isNew || checkedSamples.size() == MAX_CHECKED_SAMPLES) {
+            checkedSamples = null;
         }
     }
 
     @Override
     public void teardownTest(BackendListenerContext context) {
-        if (sender == null) {
+        if (cancelled) {
+            return;
+        }
+        if (sender == null && upload == null) {
             tellUser(NO_TEST_RUN + "The reason is in the JMeter log. You can upload the JTL file of this test.");
             return;
         }
@@ -178,12 +336,18 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 await(testEnded, SHUTDOWN_TEST_LIMIT_MS);
             }
         }
-        // This limit is also for a transfer that started at the end of the test.
-        sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
+        if (upload == null) {
+            // This limit is also for a transfer that started at the end of the test.
+            sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
+        }
         Thread worker = new Thread(() -> finish(true), "perfstation-finish");
         worker.setDaemon(true);
         worker.start();
-        await(finished, SHUTDOWN_TRANSFER_LIMIT_MS + SHUTDOWN_END_RUN_LIMIT_MS);
+        if (!await(finished, SHUTDOWN_TRANSFER_LIMIT_MS) && upload != null) {
+            // The user then gets the message with the file and the command.
+            upload.stop();
+        }
+        await(finished, SHUTDOWN_END_RUN_LIMIT_MS);
     }
 
     /** The threads complete their current requests. An immediate stop would add failed samples to the test run. */
@@ -191,11 +355,12 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         StandardJMeterEngine.stopEngine();
     }
 
-    private static void await(CountDownLatch latch, long limitMs) {
+    private static boolean await(CountDownLatch latch, long limitMs) {
         try {
-            latch.await(limitMs, TimeUnit.MILLISECONDS);
+            return latch.await(limitMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -210,9 +375,24 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
         testEnded.countDown();
         try {
-            endRun(sender.finish(NO_PROGRESS_LIMIT_MS), interrupted);
+            if (upload == null) {
+                endRun(sender.finish(NO_PROGRESS_LIMIT_MS), interrupted);
+            } else {
+                finishUpload();
+            }
         } finally {
             finished.countDown();
+        }
+    }
+
+    private void finishUpload() {
+        UploadAfterTest.Outcome outcome = shuttingDown ? upload.keepFile() : upload.upload();
+        log.info("The test ended. {}", outcome.message);
+        String message = "PerfStation: " + outcome.message;
+        if (outcome.problem) {
+            alertUser(message);
+        } else {
+            tellUser(message);
         }
     }
 
@@ -231,6 +411,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             if (!report.isComplete() && stopFirst) {
                 markIncomplete(report);
             }
+            LastRun.save(api.itemId(), config.project, config.scenario);
             log.info("The test run ended. {}", report);
             String message = "PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
                     + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl();

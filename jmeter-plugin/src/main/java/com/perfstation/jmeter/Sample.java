@@ -21,4 +21,8 @@ final class Sample {
     String sutHostname;
     String threadName;
     String failureMessage;
+    /** Only for the results file, because the API does not have this field. */
+    transient String dataType;
+    /** The time of the timers in a transaction. Only for the results file, because the API does not have this field. */
+    transient Long idleTime;
 }

@@ -18,9 +18,16 @@ final class PluginConfig {
     static final String BATCH_SIZE = "perfstation.batch.size";
     static final String CA_CERT = "perfstation.ca.cert";
 
+    static final String SEND = "perfstation.send";
+    /** Only a JMeter property, not a parameter of the listener. Other plugins read it too. */
+    static final String CLI_PATH = "perfstation.cliPath";
+
     static final String API_TOKEN_VARIABLE = "PERFSTATION_API_TOKEN";
     static final int MAX_BATCH_SIZE = 500;
+    /** The limit of PerfStation for the names of a project, a scenario and an environment. */
+    static final int MAX_NAME_LENGTH = 50;
 
+    /** Null when the CLI uses its own address. */
     final String url;
     final String listenerUrl;
     final String apiToken;
@@ -31,14 +38,20 @@ final class PluginConfig {
     final String note;
     final int batchSize;
     final String caCert;
+    final SendMode sendMode;
+    final String cliPath;
 
     PluginConfig(UnaryOperator<String> parameters, UnaryOperator<String> environmentVariables) {
-        url = baseUrl(URL, required(parameters, URL));
+        sendMode = SendMode.of(optional(parameters, SEND));
+        String address = sendMode == SendMode.AFTER_TEST ? optional(parameters, URL) : required(parameters, URL);
+        url = address == null ? null : baseUrl("The parameter " + URL, address);
         String listener = optional(parameters, LISTENER_URL);
-        listenerUrl = listener == null ? url : baseUrl(LISTENER_URL, listener);
+        listenerUrl = listener == null ? url : baseUrl("The parameter " + LISTENER_URL, listener);
         String token = optional(parameters, API_TOKEN);
         apiToken = token == null ? optional(environmentVariables, API_TOKEN_VARIABLE) : token;
-        if (apiToken == null) {
+        boolean cliHasToken = sendMode == SendMode.AFTER_TEST
+                && optional(environmentVariables, PerfStationCli.TOKEN_VARIABLE) != null;
+        if (apiToken == null && !cliHasToken) {
             throw new IllegalArgumentException("Set the environment variable " + API_TOKEN_VARIABLE
                     + " or the parameter " + API_TOKEN);
         }
@@ -49,6 +62,12 @@ final class PluginConfig {
         note = optional(parameters, NOTE);
         batchSize = batchSize(optional(parameters, BATCH_SIZE));
         caCert = optional(parameters, CA_CERT);
+        String cli = optional(parameters, CLI_PATH);
+        cliPath = cli == null ? "perfstation" : expandHome(cli);
+    }
+
+    static String expandHome(String path) {
+        return path.startsWith("~/") ? System.getProperty("user.home") + path.substring(1) : path;
     }
 
     private static String optional(UnaryOperator<String> source, String name) {
@@ -64,21 +83,25 @@ final class PluginConfig {
         return value;
     }
 
-    private static String baseUrl(String name, String value) {
+    /** @param name the start of the error message */
+    static String baseUrl(String name, String value) {
         try {
             URI uri = new URI(value);
             boolean http = "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
-            if (uri.getRawUserInfo() != null) {
+            String authority = uri.getRawAuthority() == null ? "" : uri.getRawAuthority();
+            if (authority.contains("@")) {
                 // The plugin writes the address to the log and to the console.
-                throw new IllegalArgumentException("The parameter " + name + " must not have a user name or a password");
+                throw new IllegalArgumentException(name + " must not have a user name or a password");
             }
-            if (http && uri.getHost() != null && uri.getQuery() == null && uri.getFragment() == null) {
+            // Java finds no host in a name with an underscore, but a service of Docker Compose can have such a name.
+            boolean hasHost = uri.getHost() != null || authority.matches("[\\w.-]+(:\\d+)?");
+            if (http && hasHost && uri.getQuery() == null && uri.getFragment() == null) {
                 return value.replaceAll("/+$", "");
             }
         } catch (URISyntaxException e) {
             // The message below explains the correct format.
         }
-        throw new IllegalArgumentException("The parameter " + name
+        throw new IllegalArgumentException(name
                 + " must be an HTTP or HTTPS address, for example https://perfstation.example.com");
     }
 
