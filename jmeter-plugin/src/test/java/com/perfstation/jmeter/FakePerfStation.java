@@ -58,6 +58,8 @@ final class FakePerfStation implements AutoCloseable {
     volatile boolean withoutToken;
     /** Each batch needs a permit before the answer. */
     final Semaphore batchPermits = new Semaphore(Integer.MAX_VALUE);
+    /** Each request that starts a test run needs a permit before the answer. */
+    final Semaphore startPermits = new Semaphore(Integer.MAX_VALUE);
     /** Status codes of the next requests for the test run. An empty queue means 200. */
     final Deque<Integer> itemStatuses = new ArrayDeque<>();
     /** The time that the listener needs for a batch. */
@@ -136,15 +138,17 @@ final class FakePerfStation implements AutoCloseable {
         String token = exchange.getRequestHeaders().getFirst("x-access-token");
         requests.add(new Request(exchange.getRequestMethod(), path, token, body));
         if (path.equals("/api/v1/test-run/log-samples") && body.getAsJsonArray("samples").size() > 0) {
-            holdBatch();
+            hold(batchPermits, batchDelayMs);
+        } else if (path.endsWith("/start-async")) {
+            hold(startPermits, 0);
         }
         answer(exchange, path, token, body);
     }
 
-    private void holdBatch() {
+    private static void hold(Semaphore permits, long delayMs) {
         try {
-            batchPermits.acquire();
-            Thread.sleep(batchDelayMs);
+            permits.acquire();
+            Thread.sleep(delayMs);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

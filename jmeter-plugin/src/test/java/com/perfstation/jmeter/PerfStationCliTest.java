@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -81,7 +82,7 @@ class PerfStationCliTest {
 
     @Test
     void uploadsTheFile() throws Exception {
-        Path certificate = Files.createFile(directory.resolve("ca.pem"));
+        Path certificate = certificate();
         PerfStationCli cli = cli(PluginConfig.CA_CERT, certificate.toString(), PluginConfig.SUT_VERSION, "1.2.3");
         cli.check();
         assertFalse(script.uploaded());
@@ -173,6 +174,59 @@ class PerfStationCliTest {
         Path missing = directory.resolve("missing.pem");
         assertEquals("The plugin cannot read the CA certificate " + missing, assertThrows(IOException.class,
                 () -> cli(PluginConfig.CA_CERT, missing.toString()).check()).getMessage());
+    }
+
+    private static Path certificate() throws Exception {
+        return Paths.get(PerfStationCliTest.class.getResource("/ca.pem").toURI());
+    }
+
+    /** The CLI reads the certificate only for the upload, so it finds the problem after the test. */
+    @Test
+    void refusesAFileWithoutACertificate() throws Exception {
+        String block = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+        for (String[] wrong : new String[][] {{"", "has no CA certificate in the PEM format"},
+            {"127.0.0.1 localhost\n", "has no CA certificate in the PEM format"},
+            {block, "has a CA certificate that is not valid"}}) {
+            Path file = Files.write(directory.resolve("wrong.pem"), wrong[0].getBytes("UTF-8"));
+            assertEquals("The file " + file + " " + wrong[1], assertThrows(IOException.class,
+                    () -> cli(PluginConfig.CA_CERT, file.toString()).check()).getMessage());
+        }
+    }
+
+    /** The CLI also accepts such a file. */
+    @Test
+    void acceptsACertificateWithOtherText() throws Exception {
+        String text = "Žluťoučký kůň\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+                + new String(Files.readAllBytes(certificate()), "UTF-8");
+        Path file = Files.write(directory.resolve("all.pem"), text.getBytes("UTF-8"));
+        cli(PluginConfig.CA_CERT, file.toString()).check();
+        assertTrue(script.check().contains("--cacert=" + file), script.check());
+    }
+
+    /** Another Node.js in PATH is possibly too old for the CLI. */
+    @Test
+    void usesTheNodeNextToTheCli() throws Exception {
+        script.answer("printf '{\"itemId\":\"%s\"}' \"$PATH\"");
+        String path = cli().upload(results, null);
+        assertEquals(directory.toString(), path.split(File.pathSeparator)[0]);
+        assertTrue(path.endsWith(System.getenv("PATH")), path);
+    }
+
+    @Test
+    void explainsAnErrorOfNode() throws Exception {
+        script.answerDryRun("cat >&2 << 'END'\nfile:///cli/http-client.js:1\nimport { openAsBlob } from \"node:fs\";\n"
+                + "         ^^^^^^^^^^\nSyntaxError: The module does not provide openAsBlob\n    at ModuleJob.run (node:1:2)\n"
+                + "\nNode.js v18.17.1\nEND\nexit 1");
+        assertEquals("The PerfStation CLI failed with exit code 1. Node.js v18.17.1 stopped with an error. Possibly the "
+                + "CLI needs a different version of Node.js. SyntaxError: The module does not provide openAsBlob",
+                assertThrows(IOException.class, () -> cli().check()).getMessage());
+    }
+
+    @Test
+    void explainsAStoppedCheck() throws Exception {
+        script.answerDryRun("exit 130");
+        assertEquals("Somebody stopped JMeter during the check of the settings.",
+                assertThrows(IOException.class, () -> cli().check()).getMessage());
     }
 
     @Test

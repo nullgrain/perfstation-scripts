@@ -1,6 +1,7 @@
 package com.perfstation.jmeter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -39,6 +40,19 @@ class ResultsFileTest {
                     new String(Files.readAllBytes(file.path), StandardCharsets.UTF_8));
         } finally {
             Files.deleteIfExists(file.path);
+        }
+    }
+
+    @Test
+    void explainsAMissingDirectoryForTemporaryFiles() {
+        String directory = System.getProperty("java.io.tmpdir");
+        System.setProperty("java.io.tmpdir", "/no/such/directory");
+        try {
+            String message = assertThrows(IOException.class, ResultsFile::new).getMessage();
+            assertEquals("The plugin cannot create a file in the directory for temporary files /no/such/directory. Make "
+                    + "sure that the directory exists, that it has free space, and that JMeter can write to it.", message);
+        } finally {
+            System.setProperty("java.io.tmpdir", directory);
         }
     }
 

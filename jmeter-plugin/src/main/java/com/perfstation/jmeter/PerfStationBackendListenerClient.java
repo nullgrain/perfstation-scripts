@@ -34,6 +34,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     private static final long SHUTDOWN_TEST_LIMIT_MS = 4_000;
     private static final long SHUTDOWN_TRANSFER_LIMIT_MS = 4_000;
     private static final long SHUTDOWN_END_RUN_LIMIT_MS = 2_000;
+    /** When JMeter stops during the start of a test, there is nothing to transfer. */
+    private static final long SHUTDOWN_START_LIMIT_MS = SHUTDOWN_TEST_LIMIT_MS + SHUTDOWN_TRANSFER_LIMIT_MS;
     /** Much longer than JMeter needs to stop its engine. */
     private static final long CANCEL_PAUSE_MS = 500;
     private static final int MESSAGE_COLUMNS = 60;
@@ -48,6 +50,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     private SampleSender sender;
     /** Null when the plugin sends the samples during the test. */
     private UploadAfterTest upload;
+    /** Null when the plugin sends the samples during the test. */
+    private PerfStationCli cli;
     private Thread shutdownHook;
     private boolean localEngine;
     /** The user already has the message that the test did not start. */
@@ -55,6 +59,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     /** Null after the check. It does not keep the samples, because they can have large responses. */
     private Set<String> checkedSamples = new HashSet<>();
     private final AtomicBoolean finishStarted = new AtomicBoolean();
+    /** Open when the test run or the file exists, or when the plugin could not create it. */
+    private final CountDownLatch startEnded = new CountDownLatch(1);
     private final CountDownLatch testEnded = new CountDownLatch(1);
     private final CountDownLatch finished = new CountDownLatch(1);
     private volatile boolean shuttingDown;
@@ -90,6 +96,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             startRun(context);
         } catch (Exception e) {
             log.error("The PerfStation plugin cannot create a test run", e);
+            removeShutdownHook();
             if (isStartedByLocalEngine()) {
                 // The exit code of JMeter is 0 in this case.
                 cancelled = true;
@@ -98,6 +105,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 return;
             }
             alertUser(NO_TEST_RUN + "The distributed test continues. " + reason(e));
+        } finally {
+            startEnded.countDown();
         }
     }
 
@@ -118,13 +127,30 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         config = new PluginConfig(name -> setting(context, name), System::getenv);
         localEngine = isStartedByLocalEngine();
         mapper = new SampleMapper(localEngine ? JMeterUtils.getLocalHostName() : null);
-        if (config.sendMode == SendMode.AFTER_TEST) {
-            upload = new UploadAfterTest(config, new PerfStationCli(config));
-        } else {
-            startSending();
-        }
+        cli = config.sendMode == SendMode.AFTER_TEST ? new PerfStationCli(config) : null;
+        // Before the test run exists: somebody can stop JMeter while PerfStation creates it.
         shutdownHook = new Thread(this::finishOnShutdown, "perfstation-shutdown");
-        Runtime.getRuntime().addShutdownHook(shutdownHook);
+        addShutdownHook(shutdownHook);
+        if (cli == null) {
+            startSending();
+        } else {
+            upload = new UploadAfterTest(config, cli);
+        }
+    }
+
+    void addShutdownHook(Thread hook) {
+        Runtime.getRuntime().addShutdownHook(hook);
+    }
+
+    private void removeShutdownHook() {
+        if (shutdownHook == null) {
+            return;
+        }
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException e) {
+            log.debug("The JVM stops now", e);
+        }
     }
 
     private void startSending() throws Exception {
@@ -267,9 +293,15 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
     }
 
-    /** When a test ends during a transaction, JMeter gives the transaction without its message. */
+    /**
+     * When a test ends during a transaction, JMeter gives the transaction without its message. A sampler can also have
+     * no message, but it has other values, or JMeter gave its sub-results new names: "Sampler-0", "Sampler-1".
+     */
     private static boolean isInterruptedTransaction(SampleResult result) {
-        return isEmpty(result.getResponseMessage()) && result.getURL() == null && isEmpty(result.getDataType());
+        SampleResult[] parts = result.getSubResults();
+        return parts.length > 0 && !(result.getSampleLabel() + "-0").equals(parts[0].getSampleLabel())
+                && isEmpty(result.getResponseMessage()) && result.getURL() == null && isEmpty(result.getDataType())
+                && isEmpty(result.getSamplerData());
     }
 
     private static boolean isEmpty(String text) {
@@ -315,11 +347,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             return;
         }
         finish(false);
-        try {
-            Runtime.getRuntime().removeShutdownHook(shutdownHook);
-        } catch (IllegalStateException e) {
-            log.debug("The JVM stops now", e);
-        }
+        removeShutdownHook();
     }
 
     /**
@@ -327,27 +355,54 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
      * itself does not stop the test threads, so the plugin asks it to. The test then ends in the usual way.
      */
     void finishOnShutdown() {
+        long begin = System.nanoTime();
         shuttingDown = true;
+        boolean isStarting = startEnded.getCount() > 0;
         if (testEnded.getCount() > 0) {
             stoppedEarly = true;
             if (localEngine) {
                 tellUser("PerfStation: the test stops now. This can take some seconds.");
                 stopLocalTest();
-                await(testEnded, SHUTDOWN_TEST_LIMIT_MS);
             }
         }
+        if (!awaitStart(begin)) {
+            return;
+        }
+        // Other listeners cannot start now, and JMeter then does not end the test. Such a test has no samples.
+        if (localEngine && !isStarting) {
+            await(testEnded, SHUTDOWN_TEST_LIMIT_MS);
+        }
+        long transferLimit = Math.min(SHUTDOWN_TRANSFER_LIMIT_MS, timeLeft(begin, SHUTDOWN_START_LIMIT_MS));
         if (upload == null) {
             // This limit is also for a transfer that started at the end of the test.
-            sender.limitTime(SHUTDOWN_TRANSFER_LIMIT_MS);
+            sender.limitTime(transferLimit);
         }
         Thread worker = new Thread(() -> finish(true), "perfstation-finish");
         worker.setDaemon(true);
         worker.start();
-        if (!await(finished, SHUTDOWN_TRANSFER_LIMIT_MS) && upload != null) {
+        if (!await(finished, transferLimit) && upload != null) {
             // The user then gets the message with the file and the command.
             upload.stop();
         }
         await(finished, SHUTDOWN_END_RUN_LIMIT_MS);
+    }
+
+    /** Returns false when there is no test run and no file that the plugin must end. */
+    private boolean awaitStart(long begin) {
+        if (startEnded.getCount() > 0 && cli != null) {
+            // Nobody needs the result of the check, and the plugin deletes its files after it.
+            cli.stop();
+        }
+        if (await(startEnded, timeLeft(begin, SHUTDOWN_START_LIMIT_MS))) {
+            return sender != null || upload != null;
+        }
+        tellUser("PerfStation: JMeter stops now, but PerfStation did not answer the request to create a test run. "
+                + "A test run without samples possibly stays in progress.");
+        return false;
+    }
+
+    private static long timeLeft(long begin, long limitMs) {
+        return Math.max(0, limitMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin));
     }
 
     /** The threads complete their current requests. An immediate stop would add failed samples to the test run. */

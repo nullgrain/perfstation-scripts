@@ -221,7 +221,8 @@ class PerfStationApi implements Closeable {
             case 429:
                 return Delivery.NOT_SENT;
             default:
-                return status >= 300 && status < 500 ? Delivery.REJECTED : Delivery.UNKNOWN;
+                // The listener confirms a batch only with 201. Thus HTTP 200 is from a different server.
+                return status < 500 ? Delivery.REJECTED : Delivery.UNKNOWN;
         }
     }
 

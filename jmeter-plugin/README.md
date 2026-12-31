@@ -133,9 +133,9 @@ The server address and the API token can be empty in the settings:
   variable.
 
 Before the test, the plugin examines the settings with `perfstation publish --dry-run`. The test does not
-start if the CLI does not start, if it has no address, or if it does not accept a value, for example a
-note that is too long. This does not connect to PerfStation, so the plugin finds a wrong token or a
-missing scenario only after the test.
+start if the CLI does not start, if it has no address, if the file of the CA certificate has no valid
+certificate, or if the CLI does not accept a value, for example a note that is too long. This does not
+connect to PerfStation, so the plugin finds a wrong token or a missing scenario only after the test.
 
 If somebody stops the JMeter process during the test, the plugin does not upload the file, but keeps it.
 If somebody stops the process during the upload, the plugin waits 4 seconds and then stops the upload.
@@ -269,6 +269,10 @@ the test was successful.
 stops the test: the threads complete their current requests and start no new ones. The plugin then
 sends the samples that are left and ends the test run in the usual way. This takes at most 10
 seconds. The console shows that the test was stopped before its end, but the test run does not.
+
+If PerfStation creates the test run at this time, the plugin waits at most 8 seconds for the answer, and
+then ends the test run as `incomplete`. Without an answer, the console shows that a test run without
+samples possibly stays in progress.
 
 The plugin ends the test run as `incomplete`, also when somebody set `failed` before, if the threads
 do not stop in 4 seconds (for example because of a slow request or a long timer), if PerfStation did

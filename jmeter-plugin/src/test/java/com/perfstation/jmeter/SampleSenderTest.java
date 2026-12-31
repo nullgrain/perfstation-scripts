@@ -144,7 +144,7 @@ class SampleSenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 408, 500, 502, 504, 200})
+    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 408, 500, 502, 504})
     void doesNotRepeatABatchWithAnUnknownResult(int status) {
         server.batchStatuses.add(status);
         add(700);
@@ -308,7 +308,7 @@ class SampleSenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {400, 404, 415, 302})
+    @ValueSource(ints = {200, 204, 400, 404, 415, 302})
     void countsARejectedBatchAndContinues(int status) {
         server.batchStatuses.add(status);
         add(700);
