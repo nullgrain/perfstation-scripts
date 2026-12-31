@@ -180,7 +180,7 @@ class PerfStationApi implements Closeable {
      */
     boolean isListenerAvailable() {
         Delivery delivery = post(encodeBatch(Collections.emptyList()), Delivery.REJECTED);
-        return delivery != Delivery.UNKNOWN && delivery != Delivery.NOT_SENT;
+        return delivery != Delivery.UNKNOWN && delivery != Delivery.NOT_SENT && delivery != Delivery.NOT_FROM_LISTENER;
     }
 
     Delivery sendBatch(byte[] batch) {
@@ -221,7 +221,10 @@ class PerfStationApi implements Closeable {
             case 429:
                 return Delivery.NOT_SENT;
             default:
-                // The listener confirms a batch only with 201. Thus HTTP 200 is from a different server.
+                if (status < 300) {
+                    // The listener confirms a batch only with 201.
+                    return Delivery.NOT_FROM_LISTENER;
+                }
                 return status < 500 ? Delivery.REJECTED : Delivery.UNKNOWN;
         }
     }

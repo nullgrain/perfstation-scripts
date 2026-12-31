@@ -251,6 +251,7 @@ when it is certain that PerfStation did not store it:
 | HTTP 403: the ingestion token is not valid any more. It is valid for 24 hours. | Gets a new token for the same test run, and sends the batch again. |
 | HTTP 413: the request is too large | Divides the batch and sends the parts. |
 | No answer after the request, HTTP 408 or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, and sends one sample at a time until PerfStation gives a clear answer. |
+| HTTP 200 or a different 2xx, but not 201: the answer is not from PerfStation, for example the maintenance page of a proxy | Counts the samples as not stored. Then waits until the listener is available. |
 | HTTP 409: the test run is closed | Stops. Counts all other samples as not stored. |
 | A different answer | Counts the samples as not stored, and continues with the next batch. |
 

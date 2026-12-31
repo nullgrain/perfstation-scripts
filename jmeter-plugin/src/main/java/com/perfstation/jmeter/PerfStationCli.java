@@ -284,13 +284,13 @@ class PerfStationCli {
             environment.put(TOKEN_VARIABLE, config.apiToken);
         }
         environment.put("PERFSTATION_CLI_NO_UPDATE_CHECK", "1");
-        // npm installs the CLI next to its Node.js. A JMeter that somebody started from the desktop does not find it, and
-        // a different Node.js in PATH is possibly too old for the CLI.
+        // npm installs the CLI next to Node.js. A JMeter that somebody started from the desktop does not find Node.js.
+        // The Node.js of the user has priority: the CLI then runs as in the terminal of the user.
         File directory = new File(config.cliPath).getParentFile();
         if (directory != null) {
             String name = environment.keySet().stream().filter("PATH"::equalsIgnoreCase).findFirst().orElse("PATH");
             String path = environment.get(name);
-            environment.put(name, path == null ? directory.getPath() : directory + File.pathSeparator + path);
+            environment.put(name, path == null ? directory.getPath() : path + File.pathSeparator + directory);
         }
     }
 

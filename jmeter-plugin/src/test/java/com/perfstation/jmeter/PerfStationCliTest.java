@@ -203,13 +203,12 @@ class PerfStationCliTest {
         assertTrue(script.check().contains("--cacert=" + file), script.check());
     }
 
-    /** Another Node.js in PATH is possibly too old for the CLI. */
+    /** The CLI must run as in the terminal of the user. The Node.js next to the CLI is only for a PATH without one. */
     @Test
-    void usesTheNodeNextToTheCli() throws Exception {
+    void usesTheNodeOfTheUserBeforeTheOneNextToTheCli() throws Exception {
         script.answer("printf '{\"itemId\":\"%s\"}' \"$PATH\"");
         String path = cli().upload(results, null);
-        assertEquals(directory.toString(), path.split(File.pathSeparator)[0]);
-        assertTrue(path.endsWith(System.getenv("PATH")), path);
+        assertEquals(System.getenv("PATH") + File.pathSeparator + directory, path);
     }
 
     @Test

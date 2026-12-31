@@ -14,6 +14,8 @@ enum Delivery {
     RUN_CLOSED,
     /** The listener did not accept the batch. */
     REJECTED,
+    /** A different server answered, for example a proxy with a maintenance page. The listener did not store the batch. */
+    NOT_FROM_LISTENER,
     /** The request was sent, but there is no clear answer. The listener possibly stored the batch. */
     UNKNOWN
 }
