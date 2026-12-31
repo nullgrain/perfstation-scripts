@@ -1,0 +1,255 @@
+package com.perfstation.jmeter;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+/** Uploads a file with results. The CLI reads the token only from its environment, so it is not in the command. */
+class PerfStationCli {
+
+    static final String TOKEN_VARIABLE = "PERFSTATION_CLI_API_TOKEN";
+    private static final int CHECK_LIMIT_SECONDS = 30;
+    /** After this time, the plugin does not wait for the end of the CLI, but kills it. */
+    private static final int STOP_LIMIT_SECONDS = 1;
+    /** The longest time that the CLI accepts for one request. */
+    private static final int REQUEST_LIMIT_MS = 300_000;
+    private static final int UPLOAD_LIMIT_SECONDS = 420;
+    private static final int MAX_MESSAGE = 500;
+
+    private final PluginConfig config;
+    /** The identity makes the upload repeatable: PerfStation does not create a second test run for the same one. */
+    private final String sourceRunId = UUID.randomUUID().toString();
+    private String url;
+    private volatile Process process;
+    private volatile boolean stopped;
+
+    PerfStationCli(PluginConfig config) {
+        this.config = config;
+        url = config.url;
+    }
+
+    /**
+     * Finds a wrong setting before the test, not after it. The CLI examines the values with its own rules. It does not
+     * connect to PerfStation, so a wrong token or a missing scenario is still possible.
+     */
+    void check() throws IOException {
+        if (url == null) {
+            url = savedUrl();
+        }
+        // The CLI reads this file only for an upload.
+        if (config.caCert != null && !isReadableFile(config.caCert)) {
+            throw new IOException("The plugin cannot read the CA certificate " + config.caCert);
+        }
+        Path example = fileWithOneSample();
+        try {
+            List<String> command = command(example, config.note);
+            command.add(1, "--json");
+            command.add("--dry-run");
+            run(command, CHECK_LIMIT_SECONDS);
+        } finally {
+            Files.deleteIfExists(example);
+        }
+    }
+
+    private String savedUrl() throws IOException {
+        JsonElement address = parse(run(Arrays.asList(config.cliPath, "--json", "config", "show"),
+                CHECK_LIMIT_SECONDS)).get("activeUrl");
+        if (address == null || !address.isJsonPrimitive()) {
+            throw new IOException("The PerfStation CLI has no server address. Enter the address in the PerfStation "
+                    + "settings, or save it with the command: perfstation config set-url <address>");
+        }
+        return address.getAsString();
+    }
+
+    private static boolean isReadableFile(String path) {
+        File file = new File(path);
+        return file.isFile() && file.canRead();
+    }
+
+    private static Path fileWithOneSample() throws IOException {
+        Sample sample = new Sample();
+        sample.timestamp = System.currentTimeMillis();
+        sample.label = "check";
+        sample.success = true;
+        sample.allThreads = 1;
+        try (ResultsFile file = new ResultsFile()) {
+            file.write(sample);
+            return file.path;
+        }
+    }
+
+    /** The address from the settings, or the address that {@link #check} found in the CLI. */
+    String url() {
+        return url;
+    }
+
+    /** Returns the ID of the test run. */
+    String upload(Path file, String note) throws IOException {
+        List<String> command = command(file, note);
+        command.addAll(1, Arrays.asList("--json", "--timeout=" + REQUEST_LIMIT_MS));
+        JsonElement id = parse(run(command, UPLOAD_LIMIT_SECONDS)).get("itemId");
+        if (id == null || !id.isJsonPrimitive()) {
+            throw new IOException("The answer of the PerfStation CLI has no test run ID");
+        }
+        return id.getAsString();
+    }
+
+    /** Ends an upload at the end of the JVM. PerfStation possibly has the test run already. */
+    void stop() {
+        stopped = true;
+        Process upload = process;
+        if (upload == null) {
+            return;
+        }
+        upload.destroy();
+        try {
+            if (!upload.waitFor(STOP_LIMIT_SECONDS, TimeUnit.SECONDS)) {
+                upload.destroyForcibly();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** The command for a person who uploads the file later. */
+    String describe(Path file, String note) {
+        boolean windows = File.separatorChar == '\\';
+        return command(file, note).stream().map(part -> quote(part, windows)).collect(Collectors.joining(" "));
+    }
+
+    /** On Windows, only double quotes have an effect in all shells, and a backslash is a usual character. */
+    static String quote(String part, boolean windows) {
+        if (part.matches(windows ? "[\\w@%+=:,./\\\\-]+" : "[\\w@%+=:,./-]+")) {
+            return part;
+        }
+        return windows ? '"' + part.replace("\"", "\\\"") + '"' : "'" + part.replace("'", "'\\''") + "'";
+    }
+
+    private List<String> command(Path file, String note) {
+        List<String> command = new ArrayList<>();
+        command.add(config.cliPath);
+        command.add("--base-url=" + url);
+        if (config.caCert != null) {
+            command.add("--cacert=" + config.caCert);
+        }
+        command.addAll(Arrays.asList("publish", "--file=" + file, "--format=jmeter-jtl", "--load-generator=jmeter",
+                "--project=" + config.project, "--scenario=" + config.scenario,
+                "--environment=" + config.environment, "--source-system=perfstation-jmeter-plugin",
+                "--source-run-id=" + sourceRunId));
+        if (note != null) {
+            command.add("--note=" + note);
+        }
+        if (config.sutVersion != null) {
+            command.add("--sut-version=" + config.sutVersion);
+        }
+        return command;
+    }
+
+    private String run(List<String> command, int limitSeconds) throws IOException {
+        Path output = Files.createTempFile("perfstation-cli-", ".out");
+        Path errors = Files.createTempFile("perfstation-cli-", ".err");
+        try {
+            ProcessBuilder builder = new ProcessBuilder(command)
+                    .redirectOutput(output.toFile()).redirectError(errors.toFile());
+            setEnvironment(builder.environment());
+            process = start(builder);
+            if (stopped) {
+                process.destroyForcibly();
+            }
+            process.getOutputStream().close();
+            waitFor(process, limitSeconds);
+            if (process.exitValue() != 0 && stopped) {
+                throw new IOException("JMeter stops now, and the upload did not end in time. PerfStation possibly has "
+                        + "the test run, but the command below does not create a second one.");
+            }
+            if (process.exitValue() != 0) {
+                throw new IOException("The PerfStation CLI failed with exit code " + process.exitValue() + ". "
+                        + message(read(errors)));
+            }
+            return read(output);
+        } finally {
+            Files.deleteIfExists(output);
+            Files.deleteIfExists(errors);
+        }
+    }
+
+    private Process start(ProcessBuilder builder) throws IOException {
+        try {
+            return builder.start();
+        } catch (IOException e) {
+            throw new IOException("The plugin cannot start the PerfStation CLI " + config.cliPath
+                    + ". Set the full path of the CLI in the PerfStation settings.", e);
+        }
+    }
+
+    private void setEnvironment(Map<String, String> environment) {
+        if (config.apiToken != null) {
+            environment.put(TOKEN_VARIABLE, config.apiToken);
+        }
+        environment.put("PERFSTATION_CLI_NO_UPDATE_CHECK", "1");
+        // npm installs the CLI next to Node.js. A JMeter that somebody started from the desktop does not find Node.js.
+        File directory = new File(config.cliPath).getParentFile();
+        if (directory != null) {
+            String name = environment.keySet().stream().filter("PATH"::equalsIgnoreCase).findFirst().orElse("PATH");
+            String path = environment.get(name);
+            environment.put(name, path == null ? directory.getPath() : path + File.pathSeparator + directory);
+        }
+    }
+
+    private static void waitFor(Process process, int limitSeconds) throws IOException {
+        try {
+            if (process.waitFor(limitSeconds, TimeUnit.SECONDS)) {
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+            throw new IOException("Somebody stopped the PerfStation CLI", e);
+        }
+        process.destroyForcibly();
+        throw new IOException("The PerfStation CLI did not end in " + limitSeconds + " seconds");
+    }
+
+    private static String read(Path file) throws IOException {
+        return new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
+    }
+
+    /** With {@code --json}, the CLI writes {@code {"error":{"code":…,"message":…}}}. */
+    private static String message(String errors) {
+        String text = errors;
+        try {
+            JsonObject error = parse(errors).getAsJsonObject("error");
+            // The CLI knows only its environment variable, not the token in the settings of the plugin.
+            text = "unauthorized".equals(error.get("code").getAsString())
+                    ? "PerfStation did not accept the API token." : error.get("message").getAsString();
+        } catch (IOException | RuntimeException e) {
+            // The text is not from the CLI, but for example from Node.js.
+        }
+        return text.length() <= MAX_MESSAGE ? text : text.substring(0, MAX_MESSAGE) + "…";
+    }
+
+    private static JsonObject parse(String json) throws IOException {
+        try {
+            JsonObject object = new Gson().fromJson(json, JsonObject.class);
+            if (object != null) {
+                return object;
+            }
+        } catch (JsonParseException e) {
+            // The message below is also for an empty answer.
+        }
+        throw new IOException("The answer of the PerfStation CLI is not a JSON object");
+    }
+}

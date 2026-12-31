@@ -157,8 +157,16 @@ class PerfStationApi implements Closeable {
         }
     }
 
+    String itemId() {
+        return itemId;
+    }
+
     String runUrl() {
-        return config.url + "/project/" + encode(config.project) + "/scenario/" + encode(config.scenario)
+        return runUrl(config.url, config, itemId);
+    }
+
+    static String runUrl(String url, PluginConfig config, String itemId) {
+        return url + "/project/" + encode(config.project) + "/scenario/" + encode(config.scenario)
                 + "/item/" + itemId;
     }
 

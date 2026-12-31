@@ -3,23 +3,29 @@ package com.perfstation.jmeter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.jmeter.config.Arguments;
 import org.apache.jmeter.samplers.SampleResult;
+import org.apache.jmeter.util.JMeterUtils;
 import org.apache.jmeter.visualizers.backend.BackendListenerContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
 
 @Timeout(60)
 class PerfStationBackendListenerClientTest {
@@ -29,6 +35,7 @@ class PerfStationBackendListenerClientTest {
 
     private boolean distributed;
     private boolean window;
+    private int cancelledTests;
     private final List<String> dialogs = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** The default is a test that does not stop in time. */
     private Runnable stopLocalTest = () -> { };
@@ -52,6 +59,11 @@ class PerfStationBackendListenerClientTest {
         void stopLocalTest() {
             stopLocalTest.run();
         }
+
+        @Override
+        void cancelLocalTest() {
+            cancelledTests++;
+        }
     };
     private final PrintStream standardOutput = System.out;
     private final ByteArrayOutputStream log = new ByteArrayOutputStream();
@@ -61,6 +73,7 @@ class PerfStationBackendListenerClientTest {
     @BeforeEach
     void start() throws Exception {
         System.setOut(new PrintStream(log, true));
+        JMeterProperties.reset();
         server = new FakePerfStation();
         Arguments arguments = client.getDefaultParameters();
         set(arguments, PluginConfig.URL, server.url());
@@ -72,8 +85,9 @@ class PerfStationBackendListenerClientTest {
     }
 
     @AfterEach
-    void stop() {
+    void stop() throws IOException {
         System.setOut(standardOutput);
+        JMeterProperties.reset();
         server.close();
         String text = log.toString();
         standardOutput.print(text);
@@ -109,6 +123,255 @@ class PerfStationBackendListenerClientTest {
         assertEquals(ITEM + "/stop-async", stop.path);
         assertNull(stop.body.get("status"));
         assertEquals(3, server.requests.size());
+    }
+
+    @Test
+    void usesTheJMeterPropertiesForEmptyParameters() throws Exception {
+        JMeterUtils.setProperty(PluginConfig.URL, server.url());
+        JMeterUtils.setProperty(PluginConfig.API_TOKEN, FakePerfStation.API_TOKEN);
+        JMeterUtils.setProperty(PluginConfig.ENVIRONMENT, "from the property");
+        Arguments arguments = client.getDefaultParameters();
+        set(arguments, PluginConfig.PROJECT, "shop");
+        set(arguments, PluginConfig.SCENARIO, "check out/1");
+        set(arguments, PluginConfig.ENVIRONMENT, "from the listener");
+        context = new BackendListenerContext(arguments);
+        client.setupTest(context);
+        client.teardownTest(context);
+
+        FakePerfStation.Request start = server.requests.get(0);
+        assertEquals(FakePerfStation.API_TOKEN, start.token);
+        assertEquals("from the listener", start.body.get("environment").getAsString());
+    }
+
+    private FakeCli sendAfterTheTest(Path directory) throws IOException {
+        return sendAfterTheTest(directory, server.url());
+    }
+
+    private FakeCli sendAfterTheTest(Path directory, String url) throws IOException {
+        FakeCli cli = new FakeCli(directory);
+        JMeterUtils.setProperty(PluginConfig.CLI_PATH, cli.path.toString());
+        Arguments arguments = client.getDefaultParameters();
+        set(arguments, PluginConfig.URL, url);
+        for (String name : new String[] {PluginConfig.PROJECT, PluginConfig.SCENARIO, PluginConfig.ENVIRONMENT,
+            PluginConfig.API_TOKEN}) {
+            set(arguments, name, context.getParameter(name));
+        }
+        set(arguments, PluginConfig.SEND, "after-test");
+        context = new BackendListenerContext(arguments);
+        return cli;
+    }
+
+    /** Returns the message. JMeter still ends the test, and this must have no effect. */
+    private String refusedStart() throws Exception {
+        client.setupTest(context);
+        assertEquals(1, cancelledTests);
+        String text = log.toString();
+        client.teardownTest(context);
+        assertEquals(text, log.toString(), "The end of a test that did not start has a message");
+        return text.replaceAll("(?s).*PerfStation: the test did not start\\. ([^\\n]*).*", "$1").trim();
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void uploadsTheSamplesAfterTheTest(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        client.setupTest(context);
+        sendSample("GET /health");
+        sendSample("GET /cart");
+        assertFalse(cli.uploaded());
+        client.teardownTest(context);
+
+        assertEquals(3, cli.file().size());
+        assertTrue(cli.file().get(1).contains(",GET /health,"));
+        assertEquals(FakePerfStation.API_TOKEN, cli.token());
+        assertFalse(Files.exists(cli.source()), "The file stays after the upload");
+        assertEquals(FakeCli.ITEM_ID, JMeterUtils.getProperty(LastRun.ID));
+        assertTrue(server.requests.isEmpty(), "The plugin also sent the samples during the test");
+        assertTrue(log.toString().contains("PerfStation: 2 samples uploaded, 0 not uploaded. " + server.url()));
+        assertTrue(dialogs.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void needsAnAddressForTheCli(@TempDir Path directory) throws Exception {
+        sendAfterTheTest(directory, "");
+        String message = refusedStart();
+        assertTrue(message.startsWith("The PerfStation CLI has no server address."), message);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void uploadsToTheAddressOfTheCli(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory, "");
+        cli.saveUrl("https://saved.example.com");
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertTrue(cli.arguments().contains("--base-url=https://saved.example.com"));
+        assertTrue(log.toString().contains("0 not uploaded. https://saved.example.com/project/"));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void keepsTheFileWhenTheUploadFails(@TempDir Path directory) throws Exception {
+        window = true;
+        FakeCli cli = sendAfterTheTest(directory);
+        cli.answer("exit 1");
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.teardownTest(context);
+
+        assertTrue(Files.exists(cli.source()));
+        assertTrue(dialogs.get(0).contains("The upload failed."));
+        assertTrue(dialogs.get(0).contains(cli.source().toString()));
+        assertNull(JMeterUtils.getProperty(LastRun.ID));
+        Files.delete(cli.source());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void reportsASampleThatIsNotInTheUpload(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        client.setupTest(context);
+        sendSample("GET /health");
+        sendSample(" ");
+        client.teardownTest(context);
+
+        assertTrue(cli.arguments().contains("--note=JMeter plugin: 1 samples are missing"));
+        assertTrue(log.toString().contains("THE SAMPLES ARE NOT COMPLETE. 1 samples uploaded, 1 not uploaded."));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void doesNotUploadATestWithoutSamples(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        client.setupTest(context);
+        client.teardownTest(context);
+
+        assertFalse(cli.uploaded());
+        assertTrue(log.toString().contains("The test has no samples"));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void keepsTheFileWhenTheJvmStops(@TempDir Path directory) throws Exception {
+        stopLocalTest = () -> client.teardownTest(context);
+        FakeCli cli = sendAfterTheTest(directory);
+        client.setupTest(context);
+        sendSample("GET /health");
+        client.finishOnShutdown();
+
+        assertFalse(cli.uploaded());
+        String text = log.toString();
+        assertTrue(text.contains("The plugin did not upload the results, because JMeter stops now."));
+        Path file = Paths.get(text.replaceAll("(?s).*The results are in the file (\\S+)\\. To upload.*", "$1"));
+        assertEquals(2, Files.readAllLines(file).size());
+        Files.delete(file);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void doesNotStartATestWithoutTheCli(@TempDir Path directory) throws Exception {
+        Files.delete(sendAfterTheTest(directory).path);
+        String message = refusedStart();
+        assertTrue(message.contains("cannot start the PerfStation CLI"), message);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void doesNotStartATestWithAValueThatTheCliRefuses(@TempDir Path directory) throws Exception {
+        sendAfterTheTest(directory).answerDryRun("echo 'The note is too long.' >&2; exit 1");
+        String message = refusedStart();
+        assertTrue(message.contains("The note is too long."), message);
+    }
+
+    /** The JVM can end during the upload, for example in a pipeline that somebody stops. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void stopsALongUploadAtTheEndOfTheJvm(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        cli.answer("exec sleep 60");
+        client.setupTest(context);
+        sendSample("GET /health");
+        Thread end = new Thread(() -> client.teardownTest(context));
+        end.start();
+        for (int i = 0; i < 100 && !log.toString().contains("the upload of 1 samples starts"); i++) {
+            Thread.sleep(50);
+        }
+        client.finishOnShutdown();
+
+        String text = log.toString();
+        assertTrue(text.contains("PerfStation: The upload failed. JMeter stops now, and the upload did not end in time."),
+                text);
+        Path file = Paths.get(text.replaceAll("(?s).*The results are in the file (\\S+)\\. To upload.*", "$1"));
+        assertEquals(2, Files.readAllLines(file).size());
+        Files.delete(file);
+        end.join(5_000);
+        assertFalse(end.isAlive());
+    }
+
+    @Test
+    void warnsAboutBackendListenersWithTheSameName() throws Exception {
+        SampleResult result = SampleResult.createTestSample(1_770_001_445_123L, 1_770_001_445_200L);
+        result.setSampleLabel("GET /health");
+        client.setupTest(context);
+        sendSample("GET /health");
+        assertFalse(log.toString().contains("the same name"));
+        client.handleSampleResults(Arrays.asList(result, result), context);
+        client.handleSampleResults(Arrays.asList(result, result), context);
+        client.teardownTest(context);
+
+        assertEquals(2, log.toString().split("more than one Backend Listener with the same name", -1).length - 1,
+                "One line in the log and one in the console");
+    }
+
+    @Test
+    void explainsAnUnknownServer() throws Exception {
+        Arguments arguments = client.getDefaultParameters();
+        context.getParameterNamesIterator().forEachRemaining(name -> set(arguments, name, context.getParameter(name)));
+        set(arguments, PluginConfig.URL, "http://perfstation.invalid");
+        context = new BackendListenerContext(arguments);
+
+        String message = refusedStart();
+        assertTrue(message.startsWith("The computer cannot find the server perfstation.invalid"), message);
+    }
+
+    @Test
+    void doesNotUseTheNameOfAMissingVariable() throws Exception {
+        Arguments arguments = client.getDefaultParameters();
+        set(arguments, PluginConfig.URL, server.url());
+        set(arguments, PluginConfig.PROJECT, "shop");
+        set(arguments, PluginConfig.SCENARIO, "check out/1");
+        set(arguments, PluginConfig.API_TOKEN, FakePerfStation.API_TOKEN);
+        set(arguments, PluginConfig.ENVIRONMENT, "${perfstation.environment}");
+        context = new BackendListenerContext(arguments);
+
+        assertEquals("Set the parameter perfstation.environment", refusedStart());
+        assertTrue(server.requests.isEmpty());
+    }
+
+    @Test
+    void savesTheEndedRunForOtherPlugins() throws Exception {
+        JMeterUtils.setProperty(LastRun.JMETER_TEST_START, "1770001445123");
+        client.setupTest(context);
+        assertNull(JMeterUtils.getProperty(LastRun.ID));
+        client.teardownTest(context);
+
+        assertEquals(FakePerfStation.ITEM_ID, JMeterUtils.getProperty(LastRun.ID));
+        assertEquals("shop", JMeterUtils.getProperty(LastRun.PROJECT));
+        assertEquals("check out/1", JMeterUtils.getProperty(LastRun.SCENARIO));
+        assertEquals("1770001445123", JMeterUtils.getProperty(LastRun.TEST_START));
+    }
+
+    @Test
+    void removesTheRunOfTheTestBefore() throws Exception {
+        LastRun.save("old", "shop", "checkout");
+        server.startStatuses.add(403);
+
+        refusedStart();
+        assertNull(JMeterUtils.getProperty(LastRun.ID));
+        assertNull(JMeterUtils.getProperty(LastRun.PROJECT));
     }
 
     @Test
@@ -286,6 +549,7 @@ class PerfStationBackendListenerClientTest {
     @Test
     void continuesADistributedTestWithoutARun() throws Exception {
         distributed = true;
+        window = true;
         server.startStatuses.add(401);
 
         client.setupTest(context);
@@ -293,7 +557,10 @@ class PerfStationBackendListenerClientTest {
         client.teardownTest(context);
 
         assertEquals(1, server.requests.size());
+        assertEquals(0, cancelledTests);
         assertTrue(log.toString().contains("THIS TEST HAS NO TEST RUN"));
+        assertEquals(1, dialogs.size());
+        assertTrue(dialogs.get(0).contains("The distributed test continues. "), dialogs.get(0));
     }
 
     @Test
@@ -311,7 +578,7 @@ class PerfStationBackendListenerClientTest {
         window = true;
         server.startStatuses.add(401);
 
-        assertThrows(IOException.class, () -> client.setupTest(context));
+        refusedStart();
 
         assertEquals(1, dialogs.size());
         assertTrue(dialogs.get(0).startsWith("PerfStation: the test did not start. "), dialogs.get(0));
@@ -357,12 +624,10 @@ class PerfStationBackendListenerClientTest {
     void failsWithoutARunAndWithoutTheTokenInTheMessage() throws Exception {
         server.startStatuses.add(401);
 
-        IOException error = assertThrows(IOException.class, () -> client.setupTest(context));
+        String message = refusedStart();
 
-        assertTrue(error.getMessage().contains("HTTP 401"), error.getMessage());
-        assertFalse(error.getMessage().contains(FakePerfStation.API_TOKEN), error.getMessage());
-        assertEquals(1, server.requests.size());
-        client.teardownTest(context);
+        assertTrue(message.contains("HTTP 401"), message);
+        assertFalse(message.contains(FakePerfStation.API_TOKEN), message);
         assertEquals(1, server.requests.size());
     }
 }

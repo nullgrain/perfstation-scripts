@@ -1,0 +1,61 @@
+package com.perfstation.jmeter;
+
+import java.io.BufferedWriter;
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** The samples of a test in a file with the CSV format of JMeter. The columns do not depend on the JMeter settings. */
+final class ResultsFile implements Closeable {
+
+    private static final String HEADER = "timeStamp,elapsed,label,responseCode,responseMessage,threadName,success,"
+            + "failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,Connect,Hostname";
+
+    final Path path;
+    private final BufferedWriter writer;
+    private long samples;
+    private boolean closed;
+
+    ResultsFile() throws IOException {
+        path = Files.createTempFile("perfstation-", ".csv");
+        writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8);
+        writer.write(HEADER);
+        writer.write('\n');
+    }
+
+    /** After {@link #close}, a sample has no effect: a test that somebody stopped can still create some. */
+    synchronized void write(Sample sample) throws IOException {
+        if (closed) {
+            return;
+        }
+        // From the URL, the plugin sends only the host name.
+        String url = sample.sutHostname == null ? null : "http://" + sample.sutHostname;
+        Object[] values = {sample.timestamp, sample.elapsed, sample.label, sample.responseCode, sample.responseMessage,
+            sample.threadName, sample.success, sample.failureMessage, sample.bytes, sample.sentBytes,
+            sample.grpThreads, sample.allThreads, url, sample.latency, sample.connect, sample.hostname};
+        StringBuilder line = new StringBuilder();
+        for (Object value : values) {
+            line.append(line.length() == 0 ? "" : ",").append(value == null ? "" : quote(value.toString()));
+        }
+        writer.append(line).append('\n');
+        samples++;
+    }
+
+    private static String quote(String value) {
+        boolean special = value.indexOf(',') >= 0 || value.indexOf('"') >= 0 || value.indexOf('\n') >= 0
+                || value.indexOf('\r') >= 0;
+        return special ? '"' + value.replace("\"", "\"\"") + '"' : value;
+    }
+
+    synchronized long samples() {
+        return samples;
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        closed = true;
+        writer.close();
+    }
+}
