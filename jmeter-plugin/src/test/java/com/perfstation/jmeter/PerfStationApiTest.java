@@ -1,6 +1,7 @@
 package com.perfstation.jmeter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -56,6 +57,22 @@ class PerfStationApiTest {
             assertEquals(Delivery.STORED, api.sendBatch(api.encodeBatch(Collections.singletonList(sample))));
             assertEquals(Collections.singletonList("GET /health"), listener.stored);
             assertEquals(1, backend.requests.size());
+        }
+    }
+
+    @Test
+    void sendsNoStartRequestAfterTheCancel() throws Exception {
+        try (FakePerfStation server = new FakePerfStation();
+                PerfStationApi cancelled = new PerfStationApi(server.config());
+                PerfStationApi started = new PerfStationApi(server.config())) {
+            assertTrue(cancelled.cancelStart());
+            assertThrows(PerfStationApi.RefusedException.class, cancelled::startRun);
+            assertEquals(0, server.requests.size());
+
+            started.startRun();
+            assertFalse(started.cancelStart());
+            started.startRun();
+            assertEquals(2, server.requests.size());
         }
     }
 

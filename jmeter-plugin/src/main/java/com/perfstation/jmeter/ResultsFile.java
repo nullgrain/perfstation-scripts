@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -34,7 +35,7 @@ final class ResultsFile implements Closeable {
         String directory = System.getProperty("java.io.tmpdir");
         try {
             return Files.createTempFile(Paths.get(directory), start, end);
-        } catch (IOException e) {
+        } catch (IOException | InvalidPathException e) {
             throw new IOException("The plugin cannot create a file in the directory for temporary files " + directory
                     + ". Make sure that the directory exists, that it has free space, and that JMeter can write to it.", e);
         }

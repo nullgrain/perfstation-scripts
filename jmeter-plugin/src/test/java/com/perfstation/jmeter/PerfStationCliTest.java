@@ -7,10 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -133,6 +137,11 @@ class PerfStationCliTest {
         assertEquals("The PerfStation CLI failed with exit code 1. PerfStation did not accept the API token.",
                 assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
 
+        script.answer("echo 'Warning: remote HTTP sends the token without TLS.' >&2; "
+                + "echo '{\"error\":{\"code\":\"unauthorized\",\"message\":\"Check the variable.\"}}' >&2; exit 1");
+        assertEquals("The PerfStation CLI failed with exit code 1. PerfStation did not accept the API token.",
+                assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
+
         script.answer("echo 'env: node: No such file' >&2; exit 127");
         assertEquals("The PerfStation CLI failed with exit code 127. env: node: No such file",
                 assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
@@ -176,6 +185,17 @@ class PerfStationCliTest {
                 () -> cli(PluginConfig.CA_CERT, missing.toString()).check()).getMessage());
     }
 
+    /** For example a results file: the memory is possibly not sufficient for it. */
+    @Test
+    void doesNotReadALargeFileAsACertificate() throws Exception {
+        Path large = directory.resolve("large.pem");
+        try (RandomAccessFile file = new RandomAccessFile(large.toFile(), "rw")) {
+            file.setLength(5_000_000_000L); // Only the length: the file needs no space on the disk.
+        }
+        assertEquals("The file " + large + " is too large for a CA certificate", assertThrows(IOException.class,
+                () -> cli(PluginConfig.CA_CERT, large.toString()).check()).getMessage());
+    }
+
     private static Path certificate() throws Exception {
         return Paths.get(PerfStationCliTest.class.getResource("/ca.pem").toURI());
     }
@@ -193,11 +213,11 @@ class PerfStationCliTest {
         }
     }
 
-    /** The CLI also accepts such a file. */
+    /** The CLI also accepts such a file. Java 11 itself refuses the spaces. */
     @Test
-    void acceptsACertificateWithOtherText() throws Exception {
+    void acceptsACertificateWithOtherTextAndSpaces() throws Exception {
         String text = "Žluťoučký kůň\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
-                + new String(Files.readAllBytes(certificate()), "UTF-8");
+                + new String(Files.readAllBytes(certificate()), "UTF-8").replace("\n", "  \r\n");
         Path file = Files.write(directory.resolve("all.pem"), text.getBytes("UTF-8"));
         cli(PluginConfig.CA_CERT, file.toString()).check();
         assertTrue(script.check().contains("--cacert=" + file), script.check());
@@ -209,6 +229,14 @@ class PerfStationCliTest {
         script.answer("printf '{\"itemId\":\"%s\"}' \"$PATH\"");
         String path = cli().upload(results, null);
         assertEquals(System.getenv("PATH") + File.pathSeparator + directory, path);
+    }
+
+    /** An empty entry in PATH is the current directory. */
+    @Test
+    void addsNoEmptyEntryToPath() {
+        Map<String, String> environment = new HashMap<>(Collections.singletonMap("PATH", ""));
+        cli().setEnvironment(environment);
+        assertEquals(directory.toString(), environment.get("PATH"));
     }
 
     @Test

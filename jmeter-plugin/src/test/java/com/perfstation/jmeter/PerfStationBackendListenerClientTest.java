@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -93,6 +96,10 @@ class PerfStationBackendListenerClientTest {
 
     @AfterEach
     void stop() throws IOException {
+        if (shutdownHook != null) {
+            // The end of the JVM would end a test run on a server that is closed.
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        }
         System.setOut(standardOutput);
         JMeterProperties.reset();
         server.close();
@@ -648,6 +655,43 @@ class PerfStationBackendListenerClientTest {
     }
 
     @Test
+    void endsTheRunAgainWhenAProxyAnswers() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        server.proxyPages.add("<html>Maintenance</html>");
+        client.teardownTest(context);
+
+        assertEquals(2, server.requests(ITEM + "/stop-async").size());
+        assertFalse(log.toString().contains("possibly stays in progress"), log.toString());
+    }
+
+    @Test
+    void reportsARunThatOnlyAProxyEnded() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        server.proxyPages.addAll(Collections.nCopies(3, "<html>Maintenance</html>"));
+        client.teardownTest(context);
+
+        assertTrue(log.toString().contains("PerfStation: the test run possibly stays in progress, because the request to "
+                + "end it failed. 1 samples: 1 stored, 0 not stored, 0 unknown."), log.toString());
+        assertFalse(log.toString().contains("The test run ended"), log.toString());
+    }
+
+    @Test
+    void reportsARunWithoutAConfirmedEndWhenTheJvmStops() throws Exception {
+        client.setupTest(context);
+        server.stopPermits.drainPermits();
+        Thread end = new Thread(() -> client.teardownTest(context));
+        stopLocalTest = end::start;
+        client.finishOnShutdown();
+
+        assertTrue(log.toString().contains("PerfStation did not confirm the end of the test run. The test run possibly "
+                + "stays in progress. " + server.url() + "/project/shop/"), log.toString());
+        server.stopPermits.release();
+        end.join();
+    }
+
+    @Test
     void endsTheTestInTheUsualWayWhenItStopsInTime() throws Exception {
         client.setupTest(context);
         sendSample("GET /health");
@@ -718,6 +762,35 @@ class PerfStationBackendListenerClientTest {
                 + "without samples possibly stays in progress."), log.toString());
         server.startPermits.release();
         test.join();
+        // Here the JVM does not stop, so the test must end the sender and remove the shutdown hook.
+        client.teardownTest(context);
+        assertFalse(Runtime.getRuntime().removeShutdownHook(shutdownHook));
+    }
+
+    /** A computer without a connection to PerfStation. Here, the server accepts it, but does not answer the TLS client. */
+    @Test
+    void doesNotWaitForARunThatCannotExist() throws Exception {
+        try (ServerSocket silent = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            context = new BackendListenerContext(withUrl("https://127.0.0.1:" + silent.getLocalPort()));
+            Thread test = startInBackground();
+            Socket connection = silent.accept();
+            long begin = System.nanoTime();
+            client.finishOnShutdown();
+            assertTrue(System.nanoTime() - begin < 2_000_000_000L, "The JVM waits for an answer");
+            connection.close();
+            // Without a pause before the next attempt.
+            test.interrupt();
+            test.join();
+        }
+        assertFalse(log.toString().contains("possibly stays in progress"), log.toString());
+    }
+
+    private Arguments withUrl(String url) {
+        Arguments arguments = client.getDefaultParameters();
+        context.getParameterNamesIterator()
+                .forEachRemaining(name -> set(arguments, name, context.getParameter(name)));
+        set(arguments, PluginConfig.URL, url);
+        return arguments;
     }
 
     @Test

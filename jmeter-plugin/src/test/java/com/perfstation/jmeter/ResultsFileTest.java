@@ -44,13 +44,15 @@ class ResultsFileTest {
     }
 
     @Test
-    void explainsAMissingDirectoryForTemporaryFiles() {
+    void explainsAWrongDirectoryForTemporaryFiles() {
         String directory = System.getProperty("java.io.tmpdir");
-        System.setProperty("java.io.tmpdir", "/no/such/directory");
         try {
-            String message = assertThrows(IOException.class, ResultsFile::new).getMessage();
-            assertEquals("The plugin cannot create a file in the directory for temporary files /no/such/directory. Make "
-                    + "sure that the directory exists, that it has free space, and that JMeter can write to it.", message);
+            for (String wrong : new String[] {"/no/such/directory", "not a path \0"}) {
+                System.setProperty("java.io.tmpdir", wrong);
+                String message = assertThrows(IOException.class, ResultsFile::new).getMessage();
+                assertEquals("The plugin cannot create a file in the directory for temporary files " + wrong + ". Make "
+                        + "sure that the directory exists, that it has free space, and that JMeter can write to it.", message);
+            }
         } finally {
             System.setProperty("java.io.tmpdir", directory);
         }

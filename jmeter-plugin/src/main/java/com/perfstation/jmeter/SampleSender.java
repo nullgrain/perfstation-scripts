@@ -221,6 +221,7 @@ final class SampleSender {
                     log.error("The test run does not accept samples. The plugin does not send more samples");
                     return;
                 case NOT_FROM_LISTENER:
+                    // Not sent again: if a proxy only changed the status of a stored batch, this would write duplicates.
                     log.error("The answer is not from the PerfStation listener. {} samples are not stored", batch.size());
                     return;
                 case UNAUTHORIZED:

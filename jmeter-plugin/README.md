@@ -273,7 +273,11 @@ seconds. The console shows that the test was stopped before its end, but the tes
 
 If PerfStation creates the test run at this time, the plugin waits at most 8 seconds for the answer, and
 then ends the test run as `incomplete`. Without an answer, the console shows that a test run without
-samples possibly stays in progress.
+samples possibly stays in progress. If the plugin did not send the request yet, for example because it
+cannot connect to PerfStation, there is no test run, and the plugin does not wait.
+
+If PerfStation does not confirm the end of the test run in time, the console shows that the test run
+possibly stays in progress.
 
 The plugin ends the test run as `incomplete`, also when somebody set `failed` before, if the threads
 do not stop in 4 seconds (for example because of a slow request or a long timer), if PerfStation did

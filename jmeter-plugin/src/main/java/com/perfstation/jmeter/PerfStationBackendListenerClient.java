@@ -65,6 +65,8 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     private final CountDownLatch finished = new CountDownLatch(1);
     private volatile boolean shuttingDown;
     private volatile boolean stoppedEarly;
+    /** PerfStation confirmed the end of the test run. */
+    private volatile boolean runEnded;
 
     @Override
     public Arguments getDefaultParameters() {
@@ -127,7 +129,11 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         config = new PluginConfig(name -> setting(context, name), System::getenv);
         localEngine = isStartedByLocalEngine();
         mapper = new SampleMapper(localEngine ? JMeterUtils.getLocalHostName() : null);
-        cli = config.sendMode == SendMode.AFTER_TEST ? new PerfStationCli(config) : null;
+        if (config.sendMode == SendMode.AFTER_TEST) {
+            cli = new PerfStationCli(config);
+        } else {
+            api = new PerfStationApi(config);
+        }
         // Before the test run exists: somebody can stop JMeter while PerfStation creates it.
         shutdownHook = new Thread(this::finishOnShutdown, "perfstation-shutdown");
         addShutdownHook(shutdownHook);
@@ -154,7 +160,6 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     }
 
     private void startSending() throws Exception {
-        api = new PerfStationApi(config);
         try {
             api.startRun();
         } catch (IOException | RuntimeException e) {
@@ -384,20 +389,30 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             // The user then gets the message with the file and the command.
             upload.stop();
         }
-        await(finished, SHUTDOWN_END_RUN_LIMIT_MS);
+        if (!await(finished, SHUTDOWN_END_RUN_LIMIT_MS) && upload == null && !runEnded) {
+            tellUser("PerfStation: JMeter stops now, but PerfStation did not confirm the end of the test run. "
+                    + "The test run possibly stays in progress. " + api.runUrl());
+        }
     }
 
     /** Returns false when there is no test run and no file that the plugin must end. */
     private boolean awaitStart(long begin) {
-        if (startEnded.getCount() > 0 && cli != null) {
-            // Nobody needs the result of the check, and the plugin deletes its files after it.
-            cli.stop();
+        if (startEnded.getCount() > 0) {
+            if (cli != null) {
+                // Nobody needs the result of the check, and the plugin deletes its files after it.
+                cli.stop();
+            } else if (api.cancelStart()) {
+                return false;
+            }
         }
         if (await(startEnded, timeLeft(begin, SHUTDOWN_START_LIMIT_MS))) {
             return sender != null || upload != null;
         }
-        tellUser("PerfStation: JMeter stops now, but PerfStation did not answer the request to create a test run. "
-                + "A test run without samples possibly stays in progress.");
+        // For an upload after the test, the plugin does not create a test run at the start.
+        if (cli == null) {
+            tellUser("PerfStation: JMeter stops now, but PerfStation did not answer the request to create a test run. "
+                    + "A test run without samples possibly stays in progress.");
+        }
         return false;
     }
 
@@ -463,9 +478,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             // After the mark, the stored value is correct: "incomplete", or "failed" from somebody else.
             boolean keepStatus = marked || report.isComplete() && !interrupted;
             api.stopRun(keepStatus ? null : PerfStationApi.INCOMPLETE);
-            if (!report.isComplete() && stopFirst) {
-                markIncomplete(report);
-            }
+            runEnded = true;
             LastRun.save(api.itemId(), config.project, config.scenario);
             log.info("The test run ended. {}", report);
             String message = "PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
@@ -474,6 +487,9 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
                 tellUser(message);
             } else {
                 alertUser(message);
+            }
+            if (!report.isComplete() && stopFirst) {
+                markIncomplete(report);
             }
         } catch (IOException e) {
             log.error("The plugin cannot end the test run", e);

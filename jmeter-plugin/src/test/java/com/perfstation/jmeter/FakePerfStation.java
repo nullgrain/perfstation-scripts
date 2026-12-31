@@ -60,6 +60,10 @@ final class FakePerfStation implements AutoCloseable {
     final Semaphore batchPermits = new Semaphore(Integer.MAX_VALUE);
     /** Each request that starts a test run needs a permit before the answer. */
     final Semaphore startPermits = new Semaphore(Integer.MAX_VALUE);
+    /** Each request that ends a test run needs a permit before the answer. */
+    final Semaphore stopPermits = new Semaphore(Integer.MAX_VALUE);
+    /** The pages of a proxy, which answers the next requests for the test run with HTTP 200. */
+    final Deque<String> proxyPages = new ArrayDeque<>();
     /** Status codes of the next requests for the test run. An empty queue means 200. */
     final Deque<Integer> itemStatuses = new ArrayDeque<>();
     /** The time that the listener needs for a batch. */
@@ -141,6 +145,8 @@ final class FakePerfStation implements AutoCloseable {
             hold(batchPermits, batchDelayMs);
         } else if (path.endsWith("/start-async")) {
             hold(startPermits, 0);
+        } else if (path.endsWith("/stop-async")) {
+            hold(stopPermits, 0);
         }
         answer(exchange, path, token, body);
     }
@@ -166,6 +172,8 @@ final class FakePerfStation implements AutoCloseable {
                 run.addProperty("ingestionToken", ingestionToken(++tokens));
             }
             answer(exchange, status, status == 201 ? run.toString() : "{\"message\":\"bad token " + token + "\"}");
+        } else if (!proxyPages.isEmpty()) {
+            answer(exchange, 200, proxyPages.poll());
         } else if (!itemStatuses.isEmpty()) {
             answer(exchange, itemStatuses.poll(), "");
         } else if (exchange.getRequestMethod().equals("GET")) {

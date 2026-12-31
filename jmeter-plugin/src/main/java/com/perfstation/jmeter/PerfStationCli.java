@@ -15,6 +15,7 @@ import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -36,11 +37,13 @@ class PerfStationCli {
     private static final int REQUEST_LIMIT_MS = 300_000;
     private static final int UPLOAD_LIMIT_SECONDS = 420;
     private static final int MAX_MESSAGE = 500;
+    /** Much larger than a file with all public CA certificates. */
+    private static final long MAX_CERTIFICATE_BYTES = 10_000_000;
 
     /** The exit codes after Ctrl+C and after a stop signal. A terminal sends Ctrl+C to JMeter and also to the CLI. */
     private static final List<Integer> STOP_CODES = Arrays.asList(130, 143);
     private static final Pattern CERTIFICATE =
-            Pattern.compile("-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", Pattern.DOTALL);
+            Pattern.compile("-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", Pattern.DOTALL);
     /** When Node.js cannot run a program, it writes the code, the error, the stack trace and its version. */
     private static final Pattern NODE_ERROR =
             Pattern.compile("^(\\w*Error\\b[^\\r\\n]*).*^(Node\\.js v[\\d.]+)", Pattern.DOTALL | Pattern.MULTILINE);
@@ -104,9 +107,14 @@ class PerfStationCli {
 
     /** The CLI has the same rules: at least one certificate, and it ignores a different text in the file. */
     private static void checkCertificate(String path) throws IOException {
+        File file = new File(path);
+        if (file.length() > MAX_CERTIFICATE_BYTES) {
+            // For example a results file. The memory is possibly not sufficient for it.
+            throw new IOException("The file " + path + " is too large for a CA certificate");
+        }
         String text;
         try {
-            text = new String(Files.readAllBytes(new File(path).toPath()), StandardCharsets.ISO_8859_1);
+            text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.ISO_8859_1);
         } catch (IOException | InvalidPathException e) {
             throw new IOException("The plugin cannot read the CA certificate " + path, e);
         }
@@ -117,10 +125,11 @@ class PerfStationCli {
         try {
             CertificateFactory factory = CertificateFactory.getInstance("X.509");
             do {
-                byte[] certificate = certificates.group().getBytes(StandardCharsets.ISO_8859_1);
+                // Not the text of the file: Java 11 refuses a file with spaces at the ends of the lines.
+                byte[] certificate = Base64.getMimeDecoder().decode(certificates.group(1));
                 factory.generateCertificate(new ByteArrayInputStream(certificate));
             } while (certificates.find());
-        } catch (CertificateException e) {
+        } catch (CertificateException | IllegalArgumentException e) {
             throw new IOException("The file " + path + " has a CA certificate that is not valid", e);
         }
     }
@@ -279,7 +288,7 @@ class PerfStationCli {
         }
     }
 
-    private void setEnvironment(Map<String, String> environment) {
+    void setEnvironment(Map<String, String> environment) {
         if (config.apiToken != null) {
             environment.put(TOKEN_VARIABLE, config.apiToken);
         }
@@ -290,7 +299,8 @@ class PerfStationCli {
         if (directory != null) {
             String name = environment.keySet().stream().filter("PATH"::equalsIgnoreCase).findFirst().orElse("PATH");
             String path = environment.get(name);
-            environment.put(name, path == null ? directory.getPath() : path + File.pathSeparator + directory);
+            environment.put(name, path == null || path.isEmpty()
+                    ? directory.getPath() : path + File.pathSeparator + directory);
         }
     }
 
@@ -312,11 +322,15 @@ class PerfStationCli {
         return new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
     }
 
-    /** With {@code --json}, the CLI writes {@code {"error":{"code":…,"message":…}}}. */
+    /**
+     * With {@code --json}, the CLI writes {@code {"error":{"code":…,"message":…}}} in one line. It can write a warning
+     * before this line, for example about an address without TLS.
+     */
     private static String message(String errors) {
         String text = errors;
+        String json = Arrays.stream(errors.split("\\R")).filter(line -> line.startsWith("{")).findFirst().orElse("");
         try {
-            JsonObject error = parse(errors).getAsJsonObject("error");
+            JsonObject error = parse(json).getAsJsonObject("error");
             // The CLI knows only its environment variable, not the token in the settings of the plugin.
             text = "unauthorized".equals(error.get("code").getAsString())
                     ? "PerfStation did not accept the API token." : error.get("message").getAsString();
