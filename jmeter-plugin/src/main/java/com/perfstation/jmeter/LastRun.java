@@ -15,6 +15,7 @@ final class LastRun {
     static final String ID = "perfstation.last.run.id";
     static final String PROJECT = "perfstation.last.run.project";
     static final String SCENARIO = "perfstation.last.run.scenario";
+    static final String SERVER_URL = "perfstation.last.run.server.url";
     static final String TEST_START = "perfstation.last.run.test.start";
     /** JMeter sets this property at the start of each test. */
     static final String JMETER_TEST_START = "TESTSTART.MS";
@@ -22,13 +23,15 @@ final class LastRun {
     private LastRun() {
     }
 
-    static void save(String id, String project, String scenario) {
+    /** @param serverUrl the address that the run went to. The property {@code perfstation.url} can be different. */
+    static void save(String id, PluginConfig config, String serverUrl) {
         Properties properties = JMeterUtils.getJMeterProperties();
         if (properties == null) {
             return;
         }
-        properties.setProperty(PROJECT, project);
-        properties.setProperty(SCENARIO, scenario);
+        properties.setProperty(PROJECT, config.project);
+        properties.setProperty(SCENARIO, config.scenario);
+        properties.setProperty(SERVER_URL, serverUrl);
         String testStart = properties.getProperty(JMETER_TEST_START);
         if (testStart != null) {
             properties.setProperty(TEST_START, testStart);
@@ -40,7 +43,7 @@ final class LastRun {
     static void clear() {
         Properties properties = JMeterUtils.getJMeterProperties();
         if (properties != null) {
-            for (String name : new String[] {ID, PROJECT, SCENARIO, TEST_START}) {
+            for (String name : new String[] {ID, PROJECT, SCENARIO, SERVER_URL, TEST_START}) {
                 properties.remove(name);
             }
         }

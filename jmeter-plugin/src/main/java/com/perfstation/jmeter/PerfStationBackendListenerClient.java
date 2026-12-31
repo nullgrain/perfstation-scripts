@@ -479,7 +479,7 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
             boolean keepStatus = marked || report.isComplete() && !interrupted;
             api.stopRun(keepStatus ? null : PerfStationApi.INCOMPLETE);
             runEnded = true;
-            LastRun.save(api.itemId(), config.project, config.scenario);
+            LastRun.save(api.itemId(), config, config.url);
             log.info("The test run ended. {}", report);
             String message = "PerfStation: " + (stoppedEarly ? "the test was stopped before its end. " : "")
                     + (report.isComplete() ? "" : "THE SAMPLES ARE NOT COMPLETE. ") + report + ". " + api.runUrl();

@@ -267,6 +267,7 @@ class PerfStationBackendListenerClientTest {
         assertEquals(FakePerfStation.API_TOKEN, cli.token());
         assertFalse(Files.exists(cli.source()), "The file stays after the upload");
         assertEquals(FakeCli.ITEM_ID, JMeterUtils.getProperty(LastRun.ID));
+        assertEquals(server.url(), JMeterUtils.getProperty(LastRun.SERVER_URL));
         assertTrue(server.requests.isEmpty(), "The plugin also sent the samples during the test");
         assertTrue(log.toString().contains("PerfStation: 2 samples uploaded, 0 not uploaded. " + server.url()));
         assertTrue(dialogs.isEmpty());
@@ -572,17 +573,22 @@ class PerfStationBackendListenerClientTest {
         assertEquals(FakePerfStation.ITEM_ID, JMeterUtils.getProperty(LastRun.ID));
         assertEquals("shop", JMeterUtils.getProperty(LastRun.PROJECT));
         assertEquals("check out/1", JMeterUtils.getProperty(LastRun.SCENARIO));
+        assertEquals(server.url(), JMeterUtils.getProperty(LastRun.SERVER_URL));
         assertEquals("1770001445123", JMeterUtils.getProperty(LastRun.TEST_START));
     }
 
     @Test
     void removesTheRunOfTheTestBefore() throws Exception {
-        LastRun.save("old", "shop", "checkout");
+        String[] names = {LastRun.ID, LastRun.PROJECT, LastRun.SCENARIO, LastRun.SERVER_URL, LastRun.TEST_START};
+        for (String name : names) {
+            JMeterUtils.setProperty(name, "old");
+        }
         server.startStatuses.add(403);
 
         refusedStart();
-        assertNull(JMeterUtils.getProperty(LastRun.ID));
-        assertNull(JMeterUtils.getProperty(LastRun.PROJECT));
+        for (String name : names) {
+            assertNull(JMeterUtils.getProperty(name), name);
+        }
     }
 
     @Test

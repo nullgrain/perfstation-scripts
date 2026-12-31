@@ -222,6 +222,7 @@ JMeter process can use them, for example to show the result.
 | `perfstation.last.run.id` | The ID of the test run. |
 | `perfstation.last.run.project` | The project of the test run. |
 | `perfstation.last.run.scenario` | The scenario of the test run. |
+| `perfstation.last.run.server.url` | The address of the PerfStation server that has the test run. |
 | `perfstation.last.run.test.start` | The value of the JMeter property `TESTSTART.MS` for this test. |
 
 The plugin removes the properties at the start of a test with a PerfStation listener. A test without
