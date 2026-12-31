@@ -13,12 +13,14 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.cert.CertPathBuilderException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLException;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpEntityEnclosingRequestBase;
@@ -365,7 +367,28 @@ class PerfStationApi implements Closeable {
         try (CloseableHttpResponse response = client.execute(request)) {
             String body = response.getEntity() == null ? "" : EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8);
             return new Answer(response.getStatusLine().getStatusCode(), body);
+        } catch (SSLException e) {
+            throw isNotTrusted(e) ? new SSLException(notTrusted(request.getURI().getAuthority()), e) : e;
         }
+    }
+
+    /** Not for an expired certificate or a different host name: a CA certificate does not help there. */
+    private static boolean isNotTrusted(SSLException e) {
+        Throwable cause = e;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause instanceof CertPathBuilderException;
+    }
+
+    private String notTrusted(String server) {
+        String problem = "Java cannot verify the certificate of the server " + server;
+        if (config.caCert != null) {
+            return problem + " with the file " + config.caCert + ". Examine the CA certificate in the PerfStation "
+                    + "settings or the parameter " + PluginConfig.CA_CERT;
+        }
+        return problem + ". If it is a self-signed certificate or a certificate from your own certificate authority, "
+                + "set the CA certificate in the PerfStation settings or the parameter " + PluginConfig.CA_CERT;
     }
 
     private static JsonObject parse(String body) throws IOException {
