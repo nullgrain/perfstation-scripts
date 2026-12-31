@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -37,6 +40,7 @@ class PerfStationBackendListenerClientTest {
     private boolean window;
     private int cancelledTests;
     private final List<String> dialogs = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private volatile Thread shutdownHook;
     /** The default is a test that does not stop in time. */
     private Runnable stopLocalTest = () -> { };
     private final PerfStationBackendListenerClient client = new PerfStationBackendListenerClient() {
@@ -64,6 +68,12 @@ class PerfStationBackendListenerClientTest {
         void cancelLocalTest() {
             cancelledTests++;
         }
+
+        @Override
+        void addShutdownHook(Thread hook) {
+            shutdownHook = hook;
+            super.addShutdownHook(hook);
+        }
     };
     private final PrintStream standardOutput = System.out;
     private final ByteArrayOutputStream log = new ByteArrayOutputStream();
@@ -86,6 +96,10 @@ class PerfStationBackendListenerClientTest {
 
     @AfterEach
     void stop() throws IOException {
+        if (shutdownHook != null) {
+            // The end of the JVM would end a test run on a server that is closed.
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        }
         System.setOut(standardOutput);
         JMeterProperties.reset();
         server.close();
@@ -233,6 +247,8 @@ class PerfStationBackendListenerClientTest {
         String text = log.toString();
         client.teardownTest(context);
         assertEquals(text, log.toString(), "The end of a test that did not start has a message");
+        assertFalse(shutdownHook != null && Runtime.getRuntime().removeShutdownHook(shutdownHook),
+                "The end of the JVM would stop the next test");
         return text.replaceAll("(?s).*PerfStation: the test did not start\\. ([^\\n]*).*", "$1").trim();
     }
 
@@ -303,6 +319,29 @@ class PerfStationBackendListenerClientTest {
 
         assertEquals(3, cli.file().size());
         assertTrue(cli.file().get(2).contains(",Cart,"), cli.file().get(2));
+    }
+
+    /** For example a JSR223 Sampler with a script that removes the message and the data type. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void doesNotUploadTheSubResultsOfASamplerWithoutTexts(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        SampleResult withData = result("Script", result("Part"));
+        withData.setSamplerData("the script");
+        SampleResult withNewNames = result("Java");
+        withNewNames.addSubResult(result("Part"));
+        assertEquals("Java-0", withNewNames.getSubResults()[0].getSampleLabel());
+        List<SampleResult> samples = Arrays.asList(withData, withNewNames);
+        for (SampleResult sample : samples) {
+            sample.setResponseMessage("");
+            sample.setDataType("");
+        }
+        client.setupTest(context);
+        client.handleSampleResults(samples, context);
+        client.teardownTest(context);
+
+        List<String> labels = cli.file().stream().skip(1).map(row -> row.split(",")[2]).collect(Collectors.toList());
+        assertEquals(Arrays.asList("Script", "Java"), labels);
     }
 
     /** An exception here would stop the worker of JMeter. */
@@ -616,6 +655,43 @@ class PerfStationBackendListenerClientTest {
     }
 
     @Test
+    void endsTheRunAgainWhenAProxyAnswers() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        server.proxyPages.add("<html>Maintenance</html>");
+        client.teardownTest(context);
+
+        assertEquals(2, server.requests(ITEM + "/stop-async").size());
+        assertFalse(log.toString().contains("possibly stays in progress"), log.toString());
+    }
+
+    @Test
+    void reportsARunThatOnlyAProxyEnded() throws Exception {
+        client.setupTest(context);
+        sendSample("GET /health");
+        server.proxyPages.addAll(Collections.nCopies(3, "<html>Maintenance</html>"));
+        client.teardownTest(context);
+
+        assertTrue(log.toString().contains("PerfStation: the test run possibly stays in progress, because the request to "
+                + "end it failed. 1 samples: 1 stored, 0 not stored, 0 unknown."), log.toString());
+        assertFalse(log.toString().contains("The test run ended"), log.toString());
+    }
+
+    @Test
+    void reportsARunWithoutAConfirmedEndWhenTheJvmStops() throws Exception {
+        client.setupTest(context);
+        server.stopPermits.drainPermits();
+        Thread end = new Thread(() -> client.teardownTest(context));
+        stopLocalTest = end::start;
+        client.finishOnShutdown();
+
+        assertTrue(log.toString().contains("PerfStation did not confirm the end of the test run. The test run possibly "
+                + "stays in progress. " + server.url() + "/project/shop/"), log.toString());
+        server.stopPermits.release();
+        end.join();
+    }
+
+    @Test
     void endsTheTestInTheUsualWayWhenItStopsInTime() throws Exception {
         client.setupTest(context);
         sendSample("GET /health");
@@ -630,6 +706,117 @@ class PerfStationBackendListenerClientTest {
         assertFalse(server.requests(ITEM + "/stop-async").get(0).body.has("status"));
         assertTrue(log.toString().contains("PerfStation: the test was stopped before its end. "
                 + "2 samples: 2 stored, 0 not stored, 0 unknown."), log.toString());
+    }
+
+    /** Only the start: when the JVM stops at this time, JMeter does not end the listener. */
+    private Thread startInBackground() {
+        Thread test = new Thread(() -> {
+            try {
+                client.setupTest(context);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        test.start();
+        return test;
+    }
+
+    @Test
+    void endsARunThatPerfStationCreatesDuringTheStop() throws Exception {
+        server.startPermits.drainPermits();
+        Thread test = startInBackground();
+        while (server.requests("/start-async").isEmpty()) {
+            Thread.sleep(10);
+        }
+        // A copy, so that the client can remove the original from the JVM.
+        Thread hook = new Thread(shutdownHook);
+        hook.start();
+        while (!log.toString().contains("the test stops now")) {
+            Thread.sleep(10);
+        }
+        long begin = System.nanoTime();
+        server.startPermits.release();
+        hook.join();
+
+        assertTrue(System.nanoTime() - begin < 3_000_000_000L, "The plugin waits for the end of a test without samples");
+        assertEquals(1, server.requests(ITEM + "/stop-async").size(), "The JVM ends before the test run");
+        assertEquals("incomplete", server.requests(ITEM + "/stop-async").get(0).body.get("status").getAsString());
+        test.join();
+        assertTrue(log.toString().contains("PerfStation: the test was stopped before its end. "
+                + "0 samples: 0 stored, 0 not stored, 0 unknown."), log.toString());
+    }
+
+    /** The JVM must end in 10 seconds, also when PerfStation does not answer. */
+    @Test
+    void reportsARunThatPossiblyExistsAfterTheStop() throws Exception {
+        server.startPermits.drainPermits();
+        Thread test = startInBackground();
+        while (server.requests("/start-async").isEmpty()) {
+            Thread.sleep(10);
+        }
+        long begin = System.nanoTime();
+        client.finishOnShutdown();
+
+        assertTrue(System.nanoTime() - begin < 10_000_000_000L);
+        assertTrue(log.toString().contains("PerfStation did not answer the request to create a test run. A test run "
+                + "without samples possibly stays in progress."), log.toString());
+        server.startPermits.release();
+        test.join();
+        // Here the JVM does not stop, so the test must end the sender and remove the shutdown hook.
+        client.teardownTest(context);
+        assertFalse(Runtime.getRuntime().removeShutdownHook(shutdownHook));
+    }
+
+    /** A computer without a connection to PerfStation. Here, the server accepts it, but does not answer the TLS client. */
+    @Test
+    void doesNotWaitForARunThatCannotExist() throws Exception {
+        try (ServerSocket silent = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            context = new BackendListenerContext(withUrl("https://127.0.0.1:" + silent.getLocalPort()));
+            Thread test = startInBackground();
+            Socket connection = silent.accept();
+            long begin = System.nanoTime();
+            client.finishOnShutdown();
+            assertTrue(System.nanoTime() - begin < 2_000_000_000L, "The JVM waits for an answer");
+            connection.close();
+            // Without a pause before the next attempt.
+            test.interrupt();
+            test.join();
+        }
+        assertFalse(log.toString().contains("possibly stays in progress"), log.toString());
+    }
+
+    private Arguments withUrl(String url) {
+        Arguments arguments = client.getDefaultParameters();
+        context.getParameterNamesIterator()
+                .forEachRemaining(name -> set(arguments, name, context.getParameter(name)));
+        set(arguments, PluginConfig.URL, url);
+        return arguments;
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void leavesNoFilesWhenTheJvmStopsDuringTheCheck(@TempDir Path directory, @TempDir Path temporary)
+            throws Exception {
+        sendAfterTheTest(directory).answerDryRun("exec sleep 60");
+        String usual = System.getProperty("java.io.tmpdir");
+        System.setProperty("java.io.tmpdir", temporary.toString());
+        try {
+            Thread test = startInBackground();
+            while (!Files.exists(directory.resolve("check"))) {
+                Thread.sleep(10);
+            }
+            assertEquals(3, temporary.toFile().list().length);
+            client.finishOnShutdown();
+
+            assertEquals(Collections.emptyList(), Arrays.asList(temporary.toFile().list()));
+            test.join(5_000);
+            assertFalse(test.isAlive());
+        } finally {
+            System.setProperty("java.io.tmpdir", usual);
+        }
+        assertTrue(log.toString().contains("PerfStation: the test did not start. Somebody stopped JMeter during the "
+                + "check of the settings."), log.toString());
+        assertFalse(log.toString().contains("possibly stays in progress"));
     }
 
     @Test

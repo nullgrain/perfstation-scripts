@@ -133,9 +133,9 @@ The server address and the API token can be empty in the settings:
   variable.
 
 Before the test, the plugin examines the settings with `perfstation publish --dry-run`. The test does not
-start if the CLI does not start, if it has no address, or if it does not accept a value, for example a
-note that is too long. This does not connect to PerfStation, so the plugin finds a wrong token or a
-missing scenario only after the test.
+start if the CLI does not start, if it has no address, if the file of the CA certificate has no valid
+certificate, or if the CLI does not accept a value, for example a note that is too long. This does not
+connect to PerfStation, so the plugin finds a wrong token or a missing scenario only after the test.
 
 If somebody stops the JMeter process during the test, the plugin does not upload the file, but keeps it.
 If somebody stops the process during the upload, the plugin waits 4 seconds and then stops the upload.
@@ -251,6 +251,7 @@ when it is certain that PerfStation did not store it:
 | HTTP 403: the ingestion token is not valid any more. It is valid for 24 hours. | Gets a new token for the same test run, and sends the batch again. |
 | HTTP 413: the request is too large | Divides the batch and sends the parts. |
 | No answer after the request, HTTP 408 or HTTP 5xx | Does not send the batch again. Counts its samples as **unknown**: PerfStation possibly stored them. Then waits until the listener is available, and sends one sample at a time until PerfStation gives a clear answer. |
+| HTTP 200 or a different 2xx, but not 201: the answer is not from PerfStation, for example the maintenance page of a proxy | Counts the samples as not stored. Then waits until the listener is available. |
 | HTTP 409: the test run is closed | Stops. Counts all other samples as not stored. |
 | A different answer | Counts the samples as not stored, and continues with the next batch. |
 
@@ -269,6 +270,14 @@ the test was successful.
 stops the test: the threads complete their current requests and start no new ones. The plugin then
 sends the samples that are left and ends the test run in the usual way. This takes at most 10
 seconds. The console shows that the test was stopped before its end, but the test run does not.
+
+If PerfStation creates the test run at this time, the plugin waits at most 8 seconds for the answer, and
+then ends the test run as `incomplete`. Without an answer, the console shows that a test run without
+samples possibly stays in progress. If the plugin did not send the request yet, for example because it
+cannot connect to PerfStation, there is no test run, and the plugin does not wait.
+
+If PerfStation does not confirm the end of the test run in time, the console shows that the test run
+possibly stays in progress.
 
 The plugin ends the test run as `incomplete`, also when somebody set `failed` before, if the threads
 do not stop in 4 seconds (for example because of a slow request or a long timer), if PerfStation did

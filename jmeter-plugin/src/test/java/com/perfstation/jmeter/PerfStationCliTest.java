@@ -5,11 +5,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -81,7 +86,7 @@ class PerfStationCliTest {
 
     @Test
     void uploadsTheFile() throws Exception {
-        Path certificate = Files.createFile(directory.resolve("ca.pem"));
+        Path certificate = certificate();
         PerfStationCli cli = cli(PluginConfig.CA_CERT, certificate.toString(), PluginConfig.SUT_VERSION, "1.2.3");
         cli.check();
         assertFalse(script.uploaded());
@@ -132,6 +137,11 @@ class PerfStationCliTest {
         assertEquals("The PerfStation CLI failed with exit code 1. PerfStation did not accept the API token.",
                 assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
 
+        script.answer("echo 'Warning: remote HTTP sends the token without TLS.' >&2; "
+                + "echo '{\"error\":{\"code\":\"unauthorized\",\"message\":\"Check the variable.\"}}' >&2; exit 1");
+        assertEquals("The PerfStation CLI failed with exit code 1. PerfStation did not accept the API token.",
+                assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
+
         script.answer("echo 'env: node: No such file' >&2; exit 127");
         assertEquals("The PerfStation CLI failed with exit code 127. env: node: No such file",
                 assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage());
@@ -173,6 +183,77 @@ class PerfStationCliTest {
         Path missing = directory.resolve("missing.pem");
         assertEquals("The plugin cannot read the CA certificate " + missing, assertThrows(IOException.class,
                 () -> cli(PluginConfig.CA_CERT, missing.toString()).check()).getMessage());
+    }
+
+    /** For example a results file: the memory is possibly not sufficient for it. */
+    @Test
+    void doesNotReadALargeFileAsACertificate() throws Exception {
+        Path large = directory.resolve("large.pem");
+        try (RandomAccessFile file = new RandomAccessFile(large.toFile(), "rw")) {
+            file.setLength(5_000_000_000L); // Only the length: the file needs no space on the disk.
+        }
+        assertEquals("The file " + large + " is too large for a CA certificate", assertThrows(IOException.class,
+                () -> cli(PluginConfig.CA_CERT, large.toString()).check()).getMessage());
+    }
+
+    private static Path certificate() throws Exception {
+        return Paths.get(PerfStationCliTest.class.getResource("/ca.pem").toURI());
+    }
+
+    /** The CLI reads the certificate only for the upload, so it finds the problem after the test. */
+    @Test
+    void refusesAFileWithoutACertificate() throws Exception {
+        String block = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+        for (String[] wrong : new String[][] {{"", "has no CA certificate in the PEM format"},
+            {"127.0.0.1 localhost\n", "has no CA certificate in the PEM format"},
+            {block, "has a CA certificate that is not valid"}}) {
+            Path file = Files.write(directory.resolve("wrong.pem"), wrong[0].getBytes("UTF-8"));
+            assertEquals("The file " + file + " " + wrong[1], assertThrows(IOException.class,
+                    () -> cli(PluginConfig.CA_CERT, file.toString()).check()).getMessage());
+        }
+    }
+
+    /** The CLI also accepts such a file. Java 11 itself refuses the spaces. */
+    @Test
+    void acceptsACertificateWithOtherTextAndSpaces() throws Exception {
+        String text = "Žluťoučký kůň\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+                + new String(Files.readAllBytes(certificate()), "UTF-8").replace("\n", "  \r\n");
+        Path file = Files.write(directory.resolve("all.pem"), text.getBytes("UTF-8"));
+        cli(PluginConfig.CA_CERT, file.toString()).check();
+        assertTrue(script.check().contains("--cacert=" + file), script.check());
+    }
+
+    /** The CLI must run as in the terminal of the user. The Node.js next to the CLI is only for a PATH without one. */
+    @Test
+    void usesTheNodeOfTheUserBeforeTheOneNextToTheCli() throws Exception {
+        script.answer("printf '{\"itemId\":\"%s\"}' \"$PATH\"");
+        String path = cli().upload(results, null);
+        assertEquals(System.getenv("PATH") + File.pathSeparator + directory, path);
+    }
+
+    /** An empty entry in PATH is the current directory. */
+    @Test
+    void addsNoEmptyEntryToPath() {
+        Map<String, String> environment = new HashMap<>(Collections.singletonMap("PATH", ""));
+        cli().setEnvironment(environment);
+        assertEquals(directory.toString(), environment.get("PATH"));
+    }
+
+    @Test
+    void explainsAnErrorOfNode() throws Exception {
+        script.answerDryRun("cat >&2 << 'END'\nfile:///cli/http-client.js:1\nimport { openAsBlob } from \"node:fs\";\n"
+                + "         ^^^^^^^^^^\nSyntaxError: The module does not provide openAsBlob\n    at ModuleJob.run (node:1:2)\n"
+                + "\nNode.js v18.17.1\nEND\nexit 1");
+        assertEquals("The PerfStation CLI failed with exit code 1. Node.js v18.17.1 stopped with an error. Possibly the "
+                + "CLI needs a different version of Node.js. SyntaxError: The module does not provide openAsBlob",
+                assertThrows(IOException.class, () -> cli().check()).getMessage());
+    }
+
+    @Test
+    void explainsAStoppedCheck() throws Exception {
+        script.answerDryRun("exit 130");
+        assertEquals("Somebody stopped JMeter during the check of the settings.",
+                assertThrows(IOException.class, () -> cli().check()).getMessage());
     }
 
     @Test

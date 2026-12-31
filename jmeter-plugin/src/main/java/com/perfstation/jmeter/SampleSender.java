@@ -44,8 +44,8 @@ final class SampleSender {
     /** The test threads can create samples until the JVM ends. These samples are not a part of the test run. */
     private long afterStop;
 
-    /** The pause before the next batch. Not zero when the last result is unknown. Only the sender thread uses it. */
-    private long unknownPauseMs;
+    /** The pause before the next batch. Not zero when the last answer shows an outage. Only the sender thread uses it. */
+    private long outagePauseMs;
 
     private volatile long noProgressLimitNanos = Long.MAX_VALUE;
     private volatile long lastProgress;
@@ -159,12 +159,13 @@ final class SampleSender {
     }
 
     /**
-     * After an unknown result, sends one sample at a time until the listener gives a clear answer. The listener can
-     * be available while its database is not, and then each batch gets an unknown result.
+     * After an unknown result or an answer from a different server, sends one sample at a time until the listener gives
+     * a clear answer. The listener can be available while its database is not, and then each batch gets an unknown
+     * result.
      */
     private void deliver(List<Sample> batch) throws InterruptedException {
         int next = 0;
-        while (unknownPauseMs > 0 && next < batch.size()) {
+        while (outagePauseMs > 0 && next < batch.size()) {
             if (!waitForListener()) {
                 log.error("PerfStation is not available. {} samples are not stored", batch.size() - next);
                 return;
@@ -190,8 +191,8 @@ final class SampleSender {
         long retryMs = FIRST_RETRY_MS;
         while (reserve(batch.size())) {
             Delivery delivery = send(body, batch.size());
-            unknownPauseMs = delivery != Delivery.UNKNOWN ? 0
-                    : Math.min(Math.max(unknownPauseMs * 2, FIRST_RETRY_MS), MAX_RETRY_MS);
+            outagePauseMs = delivery != Delivery.UNKNOWN && delivery != Delivery.NOT_FROM_LISTENER ? 0
+                    : Math.min(Math.max(outagePauseMs * 2, FIRST_RETRY_MS), MAX_RETRY_MS);
             if (delivery == Delivery.UNAUTHORIZED && !newToken && !isStopped()) {
                 // The token is valid for 24 hours, so a long test needs a new one.
                 delivery = renewToken();
@@ -218,6 +219,10 @@ final class SampleSender {
                 case RUN_CLOSED:
                     stopped = true;
                     log.error("The test run does not accept samples. The plugin does not send more samples");
+                    return;
+                case NOT_FROM_LISTENER:
+                    // Not sent again: if a proxy only changed the status of a stored batch, this would write duplicates.
+                    log.error("The answer is not from the PerfStation listener. {} samples are not stored", batch.size());
                     return;
                 case UNAUTHORIZED:
                 case REJECTED:
@@ -262,7 +267,7 @@ final class SampleSender {
 
     /** Each batch that is sent during an outage can get an unknown result, so wait for the end of the outage. */
     private boolean waitForListener() throws InterruptedException {
-        long retryMs = unknownPauseMs;
+        long retryMs = outagePauseMs;
         while (waitForRetry(retryMs)) {
             if (api.isListenerAvailable()) {
                 return true;

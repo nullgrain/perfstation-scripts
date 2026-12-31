@@ -64,6 +64,9 @@ class PerfStationApi implements Closeable {
     private final CloseableHttpClient client;
     private volatile String itemId;
     private volatile String ingestionToken;
+    // The lock of these two values is this object.
+    private boolean startSent;
+    private boolean startCancelled;
 
     PerfStationApi(PluginConfig config) throws IOException, GeneralSecurityException {
         this.config = config;
@@ -131,7 +134,7 @@ class PerfStationApi implements Closeable {
 
     /** Creates the test run. A second call returns the same test run with a new ingestion token. */
     void startRun() throws IOException {
-        JsonObject run = parse(callWithRetries(() -> jsonRequest(new HttpPost(itemsUrl() + "/start-async"), startBody)));
+        JsonObject run = parse(callWithRetries(this::startRequest));
         String id = string(run, "itemId");
         String token = string(run, "ingestionToken");
         if (id == null) {
@@ -147,6 +150,34 @@ class PerfStationApi implements Closeable {
         }
         itemId = id;
         ingestionToken = token;
+    }
+
+    private HttpUriRequest startRequest() {
+        HttpPost request = new HttpPost(itemsUrl() + "/start-async");
+        request.setEntity(new ByteArrayEntity(startBody.getBytes(StandardCharsets.UTF_8), ContentType.APPLICATION_JSON) {
+            @Override
+            public void writeTo(OutputStream output) throws IOException {
+                beforeStartIsSent();
+                super.writeTo(output);
+            }
+        });
+        return withApiToken(request);
+    }
+
+    private synchronized void beforeStartIsSent() throws RefusedException {
+        if (startCancelled) {
+            throw new RefusedException("JMeter stops now, so the plugin did not create a test run");
+        }
+        startSent = true;
+    }
+
+    /**
+     * Returns true when no start request left this computer, for example because there is no connection. The plugin then
+     * does not send it any more, so there is no test run.
+     */
+    synchronized boolean cancelStart() {
+        startCancelled = !startSent;
+        return startCancelled;
     }
 
     private void endEmptyRun(String id) {
@@ -180,7 +211,7 @@ class PerfStationApi implements Closeable {
      */
     boolean isListenerAvailable() {
         Delivery delivery = post(encodeBatch(Collections.emptyList()), Delivery.REJECTED);
-        return delivery != Delivery.UNKNOWN && delivery != Delivery.NOT_SENT;
+        return delivery != Delivery.UNKNOWN && delivery != Delivery.NOT_SENT && delivery != Delivery.NOT_FROM_LISTENER;
     }
 
     Delivery sendBatch(byte[] batch) {
@@ -221,7 +252,11 @@ class PerfStationApi implements Closeable {
             case 429:
                 return Delivery.NOT_SENT;
             default:
-                return status >= 300 && status < 500 ? Delivery.REJECTED : Delivery.UNKNOWN;
+                if (status < 300) {
+                    // The listener confirms a batch only with 201.
+                    return Delivery.NOT_FROM_LISTENER;
+                }
+                return status < 500 ? Delivery.REJECTED : Delivery.UNKNOWN;
         }
     }
 
@@ -313,6 +348,10 @@ class PerfStationApi implements Closeable {
     private String call(HttpUriRequest request) throws IOException {
         Answer answer = execute(request);
         if (answer.status >= 200 && answer.status < 300) {
+            if (!answer.body.trim().isEmpty()) {
+                // A proxy can show its maintenance page with HTTP 200.
+                parse(answer.body);
+            }
             return answer.body;
         }
         String message = request.getMethod() + " " + request.getURI() + " failed: " + answer;

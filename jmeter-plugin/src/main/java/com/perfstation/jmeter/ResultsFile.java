@@ -6,7 +6,9 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 
 /** The samples of a test in a file with the CSV format of JMeter. The columns do not depend on the JMeter settings. */
 final class ResultsFile implements Closeable {
@@ -21,11 +23,22 @@ final class ResultsFile implements Closeable {
     private boolean closed;
 
     ResultsFile() throws IOException {
-        path = Files.createTempFile("perfstation-", ".csv");
+        path = createTemporaryFile("perfstation-", ".csv");
         // Files.newBufferedWriter refuses a text with one half of a surrogate pair. This writer replaces the character.
         writer = new BufferedWriter(new OutputStreamWriter(Files.newOutputStream(path), StandardCharsets.UTF_8));
         writer.write(HEADER);
         writer.write('\n');
+    }
+
+    /** For a directory that does not exist, the error of Java has only the path of the file. */
+    static Path createTemporaryFile(String start, String end) throws IOException {
+        String directory = System.getProperty("java.io.tmpdir");
+        try {
+            return Files.createTempFile(Paths.get(directory), start, end);
+        } catch (IOException | InvalidPathException e) {
+            throw new IOException("The plugin cannot create a file in the directory for temporary files " + directory
+                    + ". Make sure that the directory exists, that it has free space, and that JMeter can write to it.", e);
+        }
     }
 
     /** After {@link #close}, a sample has no effect: a test that somebody stopped can still create some. */

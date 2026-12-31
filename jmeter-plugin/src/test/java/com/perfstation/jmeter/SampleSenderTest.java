@@ -144,7 +144,7 @@ class SampleSenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 408, 500, 502, 504, 200})
+    @ValueSource(ints = {FakePerfStation.CLOSE_WITHOUT_ANSWER, 408, 500, 502, 504})
     void doesNotRepeatABatchWithAnUnknownResult(int status) {
         server.batchStatuses.add(status);
         add(700);
@@ -161,6 +161,19 @@ class SampleSenderTest {
         sender.start();
 
         assertReport(sender.finish(10_000), 700, 0, 500);
+        assertEquals(Arrays.asList(500, 1, 499, 200), batchSizes());
+        assertEquals(7, server.requests("/log-samples").size());
+    }
+
+    /** A proxy can show its maintenance page with HTTP 200. Then the listener did not store the batch. */
+    @ParameterizedTest
+    @ValueSource(ints = {200, 204})
+    void waitsForTheListenerWhenAProxyAnswersInItsPlace(int status) {
+        server.batchStatuses.addAll(Arrays.asList(status, status, status));
+        add(1200);
+        sender.start();
+
+        assertReport(sender.finish(10_000), 700, 500, 0);
         assertEquals(Arrays.asList(500, 1, 499, 200), batchSizes());
         assertEquals(7, server.requests("/log-samples").size());
     }

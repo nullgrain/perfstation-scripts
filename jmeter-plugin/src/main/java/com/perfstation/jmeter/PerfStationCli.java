@@ -4,17 +4,24 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,9 +37,16 @@ class PerfStationCli {
     private static final int REQUEST_LIMIT_MS = 300_000;
     private static final int UPLOAD_LIMIT_SECONDS = 420;
     private static final int MAX_MESSAGE = 500;
+    /** Much larger than a file with all public CA certificates. */
+    private static final long MAX_CERTIFICATE_BYTES = 10_000_000;
 
     /** The exit codes after Ctrl+C and after a stop signal. A terminal sends Ctrl+C to JMeter and also to the CLI. */
     private static final List<Integer> STOP_CODES = Arrays.asList(130, 143);
+    private static final Pattern CERTIFICATE =
+            Pattern.compile("-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", Pattern.DOTALL);
+    /** When Node.js cannot run a program, it writes the code, the error, the stack trace and its version. */
+    private static final Pattern NODE_ERROR =
+            Pattern.compile("^(\\w*Error\\b[^\\r\\n]*).*^(Node\\.js v[\\d.]+)", Pattern.DOTALL | Pattern.MULTILINE);
     private static final Logger log = LoggerFactory.getLogger(PerfStationCli.class);
 
     private static final class FailedException extends IOException {
@@ -66,23 +80,23 @@ class PerfStationCli {
             url = savedUrl();
         }
         // The CLI reads this file only for an upload.
-        if (config.caCert != null && !isReadableFile(config.caCert)) {
-            throw new IOException("The plugin cannot read the CA certificate " + config.caCert);
+        if (config.caCert != null) {
+            checkCertificate(config.caCert);
         }
         Path example = fileWithOneSample();
         try {
             List<String> command = command(example, config.note);
             command.add(1, "--json");
             command.add("--dry-run");
-            run(command, CHECK_LIMIT_SECONDS);
+            runCheck(command);
         } finally {
             delete(example);
         }
     }
 
     private String savedUrl() throws IOException {
-        JsonElement address = parse(run(Arrays.asList(config.cliPath, "--json", "config", "show"),
-                CHECK_LIMIT_SECONDS)).get("activeUrl");
+        JsonElement address = parse(runCheck(Arrays.asList(config.cliPath, "--json", "config", "show")))
+                .get("activeUrl");
         String saved = address == null || !address.isJsonPrimitive() ? "" : address.getAsString().trim();
         if (saved.isEmpty()) {
             throw new IOException("The PerfStation CLI has no server address. Enter the address in the PerfStation "
@@ -91,9 +105,45 @@ class PerfStationCli {
         return PluginConfig.baseUrl("The server address of the PerfStation CLI", saved);
     }
 
-    private static boolean isReadableFile(String path) {
+    /** The CLI has the same rules: at least one certificate, and it ignores a different text in the file. */
+    private static void checkCertificate(String path) throws IOException {
         File file = new File(path);
-        return file.isFile() && file.canRead();
+        if (file.length() > MAX_CERTIFICATE_BYTES) {
+            // For example a results file. The memory is possibly not sufficient for it.
+            throw new IOException("The file " + path + " is too large for a CA certificate");
+        }
+        String text;
+        try {
+            text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.ISO_8859_1);
+        } catch (IOException | InvalidPathException e) {
+            throw new IOException("The plugin cannot read the CA certificate " + path, e);
+        }
+        Matcher certificates = CERTIFICATE.matcher(text);
+        if (!certificates.find()) {
+            throw new IOException("The file " + path + " has no CA certificate in the PEM format");
+        }
+        try {
+            CertificateFactory factory = CertificateFactory.getInstance("X.509");
+            do {
+                // Not the text of the file: Java 11 refuses a file with spaces at the ends of the lines.
+                byte[] certificate = Base64.getMimeDecoder().decode(certificates.group(1));
+                factory.generateCertificate(new ByteArrayInputStream(certificate));
+            } while (certificates.find());
+        } catch (CertificateException | IllegalArgumentException e) {
+            throw new IOException("The file " + path + " has a CA certificate that is not valid", e);
+        }
+    }
+
+    private String runCheck(List<String> command) throws IOException {
+        try {
+            return run(command, CHECK_LIMIT_SECONDS);
+        } catch (FailedException e) {
+            throw isStopped(e) ? new IOException("Somebody stopped JMeter during the check of the settings.", e) : e;
+        }
+    }
+
+    private boolean isStopped(FailedException e) {
+        return stopped || STOP_CODES.contains(e.exitCode);
     }
 
     private static Path fileWithOneSample() throws IOException {
@@ -128,7 +178,7 @@ class PerfStationCli {
         try {
             return run(command, UPLOAD_LIMIT_SECONDS);
         } catch (FailedException e) {
-            if (!stopped && !STOP_CODES.contains(e.exitCode)) {
+            if (!isStopped(e)) {
                 throw e;
             }
             throw new IOException((stopped ? "JMeter stops now, and the upload did not end in time."
@@ -137,17 +187,17 @@ class PerfStationCli {
         }
     }
 
-    /** Ends an upload at the end of the JVM. PerfStation possibly has the test run already. */
+    /** Ends a check or an upload at the end of the JVM. PerfStation possibly has the test run already. */
     void stop() {
         stopped = true;
-        Process upload = process;
-        if (upload == null) {
+        Process current = process;
+        if (current == null) {
             return;
         }
-        upload.destroy();
+        current.destroy();
         try {
-            if (!upload.waitFor(STOP_LIMIT_SECONDS, TimeUnit.SECONDS)) {
-                upload.destroyForcibly();
+            if (!current.waitFor(STOP_LIMIT_SECONDS, TimeUnit.SECONDS)) {
+                current.destroyForcibly();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -197,8 +247,8 @@ class PerfStationCli {
         if (stopped) {
             throw new IOException("JMeter stops now, so the plugin did not start the PerfStation CLI.");
         }
-        Path output = Files.createTempFile("perfstation-cli-", ".out");
-        Path errors = Files.createTempFile("perfstation-cli-", ".err");
+        Path output = ResultsFile.createTemporaryFile("perfstation-cli-", ".out");
+        Path errors = ResultsFile.createTemporaryFile("perfstation-cli-", ".err");
         try {
             ProcessBuilder builder = new ProcessBuilder(command)
                     .redirectOutput(output.toFile()).redirectError(errors.toFile());
@@ -238,17 +288,19 @@ class PerfStationCli {
         }
     }
 
-    private void setEnvironment(Map<String, String> environment) {
+    void setEnvironment(Map<String, String> environment) {
         if (config.apiToken != null) {
             environment.put(TOKEN_VARIABLE, config.apiToken);
         }
         environment.put("PERFSTATION_CLI_NO_UPDATE_CHECK", "1");
         // npm installs the CLI next to Node.js. A JMeter that somebody started from the desktop does not find Node.js.
+        // The Node.js of the user has priority: the CLI then runs as in the terminal of the user.
         File directory = new File(config.cliPath).getParentFile();
         if (directory != null) {
             String name = environment.keySet().stream().filter("PATH"::equalsIgnoreCase).findFirst().orElse("PATH");
             String path = environment.get(name);
-            environment.put(name, path == null ? directory.getPath() : path + File.pathSeparator + directory);
+            environment.put(name, path == null || path.isEmpty()
+                    ? directory.getPath() : path + File.pathSeparator + directory);
         }
     }
 
@@ -270,16 +322,25 @@ class PerfStationCli {
         return new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim();
     }
 
-    /** With {@code --json}, the CLI writes {@code {"error":{"code":…,"message":…}}}. */
+    /**
+     * With {@code --json}, the CLI writes {@code {"error":{"code":…,"message":…}}} in one line. It can write a warning
+     * before this line, for example about an address without TLS.
+     */
     private static String message(String errors) {
         String text = errors;
+        String json = Arrays.stream(errors.split("\\R")).filter(line -> line.startsWith("{")).findFirst().orElse("");
         try {
-            JsonObject error = parse(errors).getAsJsonObject("error");
+            JsonObject error = parse(json).getAsJsonObject("error");
             // The CLI knows only its environment variable, not the token in the settings of the plugin.
             text = "unauthorized".equals(error.get("code").getAsString())
                     ? "PerfStation did not accept the API token." : error.get("message").getAsString();
         } catch (IOException | RuntimeException e) {
             // The text is not from the CLI, but for example from Node.js.
+            Matcher error = NODE_ERROR.matcher(errors);
+            if (error.find()) {
+                text = error.group(2) + " stopped with an error. Possibly the CLI needs a different version of Node.js. "
+                        + error.group(1);
+            }
         }
         return text.length() <= MAX_MESSAGE ? text : text.substring(0, MAX_MESSAGE) + "…";
     }
