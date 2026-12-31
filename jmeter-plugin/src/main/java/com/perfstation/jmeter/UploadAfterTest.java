@@ -66,7 +66,7 @@ final class UploadAfterTest {
         System.out.println("PerfStation: the upload of " + results.samples() + " samples starts.");
         try {
             String id = cli.upload(results.path, note());
-            LastRun.save(id, config.project, config.scenario);
+            LastRun.save(id, config, cli.url());
             PerfStationCli.delete(results.path);
             return new Outcome((missing > 0 ? "THE SAMPLES ARE NOT COMPLETE. " : "") + results.samples()
                     + " samples uploaded, " + missing + " not uploaded. " + PerfStationApi.runUrl(cli.url(), config, id),
