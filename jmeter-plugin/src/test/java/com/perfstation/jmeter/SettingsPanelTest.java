@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JLabel;
@@ -276,6 +277,22 @@ class SettingsPanelTest {
         SettingsPanel panel = completePanel();
         panel.usePlanName.setSelected(true);
         assertTrue(problem(panel).startsWith("The test plan has no name of its own yet."));
+    }
+
+    @Test
+    void tellsWhereTheTokenIs() {
+        assertTrue(texts(panel()).contains("These settings are only on this computer"));
+
+        SettingsPanel panel = new SettingsPanel(
+                new PlanSettings(plan, listener(PluginConfig.URL, "https://old.example.com")), variables::get);
+        assertFalse(texts(panel).contains("These settings are only on this computer"));
+        assertTrue(texts(panel).contains("The plugin saves the token in the test plan."));
+        panel.setSize(panel.getPreferredSize());
+        checkTexts(panel);
+    }
+
+    private static String texts(SettingsPanel panel) {
+        return labels(panel).stream().map(JLabel::getText).collect(Collectors.joining("\n"));
     }
 
     /** Java painted some texts up to 4 % wider than their space. */

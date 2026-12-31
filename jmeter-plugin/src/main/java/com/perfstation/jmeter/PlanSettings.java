@@ -24,10 +24,13 @@ final class PlanSettings {
     private final TestPlan plan;
     /** Null when the plan has no PerfStation listener. */
     private final BackendListener listener;
+    /** The address of the server that somebody typed in the listener. It does not change during {@link #set}. */
+    private final String ownAddress;
 
     PlanSettings(TestPlan plan, BackendListener listener) {
         this.plan = plan;
         this.listener = listener;
+        ownAddress = ownListenerValue(PluginConfig.URL);
     }
 
     static boolean isPerfStation(BackendListener listener) {
@@ -83,6 +86,9 @@ final class PlanSettings {
             Argument variable = find(plan.getArguments(), name);
             return variable == null ? "" : trimmed(variable.getValue());
         }
+        if (isForOtherServer(name)) {
+            return "";
+        }
         return JMeterUtils.getPropDefault(name, "").trim();
     }
 
@@ -93,7 +99,7 @@ final class PlanSettings {
 
     /** JMeter does not evaluate an expression in a JMeter property. */
     boolean canBeExpression(String name) {
-        return isInPlan(name) || !ownListenerValue(name).isEmpty();
+        return isInPlan(name) || isInListener(name);
     }
 
     /**
@@ -106,7 +112,12 @@ final class PlanSettings {
 
     /** The value is in the listener, not on this computer. */
     boolean isInListener(String name) {
-        return !isInPlan(name) && !ownListenerValue(name).isEmpty();
+        return !isInPlan(name) && (!ownListenerValue(name).isEmpty() || isForOtherServer(name));
+    }
+
+    /** With the reference in the listener, JMeter uses the value of this computer for each address. */
+    private boolean isForOtherServer(String name) {
+        return !UserSettings.isForServer(name, ownAddress) && !listenerValue(name).equals(reference(name));
     }
 
     /** Changes the test plan. Returns false when the value is not a part of the plan, but a JMeter property. */
@@ -145,16 +156,20 @@ final class PlanSettings {
         return value.contains("${");
     }
 
-    private static boolean isInPlan(String name) {
+    static boolean isInPlan(String name) {
         return PluginConfig.PROJECT.equals(name) || PluginConfig.SCENARIO.equals(name)
                 || PluginConfig.ENVIRONMENT.equals(name);
     }
 
     /** The value that somebody typed in the listener, or an empty text. */
     private String ownListenerValue(String name) {
-        Argument parameter = listener == null ? null : find(listener.getArguments(), name);
-        String value = parameter == null ? "" : trimmed(parameter.getValue());
+        String value = listenerValue(name);
         return value.equals(reference(name)) ? "" : value;
+    }
+
+    private String listenerValue(String name) {
+        Argument parameter = listener == null ? null : find(listener.getArguments(), name);
+        return parameter == null ? "" : trimmed(parameter.getValue());
     }
 
     private static void put(Arguments arguments, String name, String value) {

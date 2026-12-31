@@ -135,6 +135,51 @@ class PlanSettingsTest {
         assertEquals("https://new.example.com", parameter(PluginConfig.URL));
     }
 
+    /** The settings of this computer are for one server. Its token must not go to a different server. */
+    @Test
+    void doesNotUseTheTokenOfADifferentServer() {
+        JMeterUtils.setProperty(PluginConfig.URL, "https://new.example.com");
+        JMeterUtils.setProperty(PluginConfig.API_TOKEN, "at-new");
+        JMeterUtils.setProperty(PluginConfig.LISTENER_URL, "https://new.example.com:6000");
+        JMeterUtils.setProperty(PluginConfig.CLI_PATH, "/opt/perfstation");
+        parameter(PluginConfig.URL, "https://old.example.com");
+        PlanSettings settings = new PlanSettings(plan, listener);
+
+        for (String name : new String[] {PluginConfig.API_TOKEN, PluginConfig.LISTENER_URL, PluginConfig.CA_CERT}) {
+            assertEquals("", settings.get(name), name);
+            assertTrue(settings.isInListener(name), name);
+        }
+        assertEquals("/opt/perfstation", settings.get(PluginConfig.CLI_PATH));
+        assertTrue(settings.set(PluginConfig.API_TOKEN, "at-old"));
+        assertEquals("at-old", parameter(PluginConfig.API_TOKEN));
+        assertEquals("at-new", JMeterUtils.getProperty(PluginConfig.API_TOKEN));
+    }
+
+    @Test
+    void usesTheTokenOfThisComputerForTheSameServer() {
+        JMeterUtils.setProperty(PluginConfig.URL, "https://perfstation.example.com");
+        JMeterUtils.setProperty(PluginConfig.API_TOKEN, "at-token");
+        parameter(PluginConfig.URL, "https://perfstation.example.com/");
+        PlanSettings settings = new PlanSettings(plan, listener);
+
+        assertEquals("at-token", settings.get(PluginConfig.API_TOKEN));
+        assertFalse(settings.isInListener(PluginConfig.API_TOKEN));
+    }
+
+    /** JMeter replaces the reference with the token of this computer, so the dialog must show it and keep it. */
+    @Test
+    void keepsTheReferenceToTheTokenOfThisComputer() {
+        JMeterUtils.setProperty(PluginConfig.API_TOKEN, "at-token");
+        parameter(PluginConfig.URL, "https://old.example.com");
+        parameter(PluginConfig.API_TOKEN, "${__P(perfstation.api.token,)}");
+        PlanSettings settings = new PlanSettings(plan, listener);
+        assertEquals("at-token", settings.get(PluginConfig.API_TOKEN));
+
+        settings.set(PluginConfig.API_TOKEN, "at-token");
+
+        assertEquals("${__P(perfstation.api.token,)}", parameter(PluginConfig.API_TOKEN));
+    }
+
     @Test
     void keepsTheExpressionsOfAnExistingListener() {
         parameter(PluginConfig.PROJECT, "${__P(project)}");

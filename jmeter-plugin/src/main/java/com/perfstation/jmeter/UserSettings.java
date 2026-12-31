@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +20,9 @@ import org.apache.jmeter.util.JMeterUtils;
 /** Saves settings in the file {@code user.properties}. JMeter reads this file at each start, also without a window. */
 final class UserSettings {
 
+    /** These values are for the server with the address {@code perfstation.url} on this computer. */
+    private static final List<String> SERVER_SETTINGS = Arrays.asList(PluginConfig.LISTENER_URL,
+            PluginConfig.API_TOKEN, PluginConfig.CA_CERT);
     private static final String FILE = "user.properties";
     private static final Pattern LINE = Pattern.compile("([^\\r\\n]*)(\\r\\n|\\r|\\n|$)");
 
@@ -26,6 +30,20 @@ final class UserSettings {
     private static final Map<String, String> NOT_SAVED = new LinkedHashMap<>();
 
     private UserSettings() {
+    }
+
+    /**
+     * Returns false for a value that is possibly for a different server. A token must not go to a different server.
+     *
+     * @param address the address in the test plan, or an empty text
+     */
+    static boolean isForServer(String name, String address) {
+        return !SERVER_SETTINGS.contains(name) || address.isEmpty()
+                || withoutSlash(address).equals(withoutSlash(JMeterUtils.getPropDefault(PluginConfig.URL, "")));
+    }
+
+    private static String withoutSlash(String address) {
+        return address.trim().replaceAll("/+$", "");
     }
 
     /** The values are immediately valid, also when the file cannot be changed. */

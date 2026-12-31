@@ -14,6 +14,8 @@ import javax.swing.JOptionPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
 import org.apache.jmeter.engine.StandardJMeterEngine;
+import org.apache.jmeter.engine.util.CompoundVariable;
+import org.apache.jmeter.functions.InvalidVariableException;
 import org.apache.jmeter.gui.GuiPackage;
 import org.apache.jmeter.samplers.SampleResult;
 import org.apache.jmeter.util.JMeterUtils;
@@ -138,13 +140,46 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
     }
 
     /** For an empty parameter, the listener uses the JMeter property with the same name, for example the API token. */
-    private static String setting(BackendListenerContext context, String name) {
-        String value = context.getParameter(name);
+    private String setting(BackendListenerContext context, String name) {
+        String value = parameter(context, name);
+        if (value.isEmpty()) {
+            value = JMeterUtils.getPropDefault(name, "").trim();
+            if (!value.isEmpty() && !UserSettings.isForServer(name, parameter(context, PluginConfig.URL))) {
+                log.warn("The plugin does not use the JMeter property {}, because the PerfStation listener has a "
+                        + "different server address than the JMeter property {}", name, PluginConfig.URL);
+                value = "";
+            }
+        }
+        return PlanSettings.isInPlan(name) ? planSetting(name, value) : value;
+    }
+
+    private String planSetting(String name, String value) {
+        String replaced = value.contains("${__") ? evaluate(value).trim() : value;
+        if (PlanSettings.isExpression(replaced)) {
+            String message = "JMeter did not replace the expression in the parameter " + name + ": " + replaced;
+            log.warn(message);
+            alertUser("PerfStation: " + message);
+        }
+        return replaced.isEmpty() && PluginConfig.SCENARIO.equals(name) ? planName() : replaced;
+    }
+
+    /** Returns an empty text for a parameter without a value. */
+    private static String parameter(BackendListenerContext context, String name) {
+        String value = context.getParameter(name, "").trim();
         // JMeter does not replace a variable that somebody removed from the test plan.
-        boolean missing = value == null || value.trim().isEmpty() || value.trim().equals("${" + name + "}");
-        String found = missing ? JMeterUtils.getPropDefault(name, null) : value;
-        boolean usesPlanName = PluginConfig.SCENARIO.equals(name) && (found == null || found.trim().isEmpty());
-        return usesPlanName ? planName() : found;
+        return value.equals("${" + name + "}") ? "" : value;
+    }
+
+    /** In a distributed test, JMeter does not evaluate the functions in the user-defined variables of the test plan. */
+    private static String evaluate(String expression) {
+        try {
+            CompoundVariable function = new CompoundVariable();
+            function.setParameters(expression);
+            return function.execute();
+        } catch (InvalidVariableException | RuntimeException e) {
+            log.warn("JMeter cannot evaluate {}: {}", expression, e.toString());
+            return expression;
+        }
     }
 
     private static String planName() {

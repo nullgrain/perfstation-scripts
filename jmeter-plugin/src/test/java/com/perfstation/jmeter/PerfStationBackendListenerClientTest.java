@@ -143,6 +143,71 @@ class PerfStationBackendListenerClientTest {
         assertEquals("from the listener", start.body.get("environment").getAsString());
     }
 
+    private void change(String name, String value) {
+        Arguments arguments = client.getDefaultParameters();
+        context.getParameterNamesIterator().forEachRemaining(each -> set(arguments, each, context.getParameter(each)));
+        set(arguments, name, value);
+        context = new BackendListenerContext(arguments);
+    }
+
+    /** A test plan of version 0.1.1 on a computer that has the settings of a different server. */
+    @Test
+    void doesNotMixTheSettingsOfTwoServers() throws Exception {
+        try (FakePerfStation other = new FakePerfStation()) {
+            JMeterUtils.setProperty(PluginConfig.URL, other.url());
+            JMeterUtils.setProperty(PluginConfig.LISTENER_URL, other.url());
+            JMeterUtils.setProperty(PluginConfig.CA_CERT, "/missing/ca.pem");
+            JMeterUtils.setProperty(PluginConfig.API_TOKEN, "at-token-of-the-other-server");
+            client.setupTest(context);
+            sendSample("GET /health");
+            client.teardownTest(context);
+
+            assertEquals(Collections.singletonList("GET /health"), server.stored);
+            assertEquals(FakePerfStation.API_TOKEN, server.requests.get(0).token);
+            assertTrue(other.requests.isEmpty());
+            assertTrue(log.toString().contains("does not use the JMeter property perfstation.listener.url"));
+        }
+    }
+
+    @Test
+    void doesNotSendTheTokenToADifferentServer() throws Exception {
+        JMeterUtils.setProperty(PluginConfig.URL, "https://other.example.com");
+        JMeterUtils.setProperty(PluginConfig.API_TOKEN, "at-token-of-the-other-server");
+        change(PluginConfig.API_TOKEN, "");
+        // The computer that runs this test can have a token in its environment.
+        client.setupTest(context);
+        client.teardownTest(context);
+
+        assertTrue(server.requests.stream().noneMatch(request -> "at-token-of-the-other-server".equals(request.token)));
+        assertTrue(log.toString().contains("does not use the JMeter property perfstation.api.token"));
+        assertFalse(log.toString().contains("at-token-of-the-other-server"));
+    }
+
+    /** In a distributed test, JMeter does not evaluate a function in a variable of the test plan. */
+    @Test
+    void evaluatesAnExpressionThatJMeterDidNotReplace() throws Exception {
+        distributed = true;
+        JMeterUtils.setProperty("environment", "nightly");
+        change(PluginConfig.ENVIRONMENT, "${__P(environment,staging)}");
+        client.setupTest(context);
+        client.teardownTest(context);
+
+        assertEquals("nightly", server.requests.get(0).body.get("environment").getAsString());
+        assertFalse(log.toString().contains("JMeter did not replace"));
+    }
+
+    @Test
+    void warnsAboutAnExpressionWithoutAValue() throws Exception {
+        window = true;
+        change(PluginConfig.ENVIRONMENT, "${host}");
+        client.setupTest(context);
+        client.teardownTest(context);
+
+        assertEquals("${host}", server.requests.get(0).body.get("environment").getAsString());
+        assertEquals(Collections.singletonList("PerfStation: JMeter did not replace the expression in the parameter "
+                + "perfstation.environment: ${host}"), dialogs);
+    }
+
     private FakeCli sendAfterTheTest(Path directory) throws IOException {
         return sendAfterTheTest(directory, server.url());
     }
@@ -328,10 +393,7 @@ class PerfStationBackendListenerClientTest {
 
     @Test
     void explainsAnUnknownServer() throws Exception {
-        Arguments arguments = client.getDefaultParameters();
-        context.getParameterNamesIterator().forEachRemaining(name -> set(arguments, name, context.getParameter(name)));
-        set(arguments, PluginConfig.URL, "http://perfstation.invalid");
-        context = new BackendListenerContext(arguments);
+        change(PluginConfig.URL, "http://perfstation.invalid");
 
         String message = refusedStart();
         assertTrue(message.startsWith("The computer cannot find the server perfstation.invalid"), message);

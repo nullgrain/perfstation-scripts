@@ -96,7 +96,9 @@ final class SettingsPanel extends JPanel {
         JTextField certificate = field(PluginConfig.CA_CERT, new TextField());
         addRow(connectionGroup, "CA certificate:", certificate, browseButton(certificate));
         addNote(connectionGroup, "Only for a server with its own certificate authority or a self-signed certificate.");
-        addNote(connectionGroup, "These settings are only on this computer, in user.properties. The token is plain text there.");
+        addNote(connectionGroup, plan.isInListener(PluginConfig.API_TOKEN)
+                ? "The plugin saves the token in the test plan. The token is plain text there."
+                : "These settings are only on this computer, in user.properties. The token is plain text there.");
 
         JPanel cliGroup = group("PerfStation CLI");
         JTextField cli = field(PluginConfig.CLI_PATH, new TextField());

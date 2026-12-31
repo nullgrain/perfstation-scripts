@@ -1,7 +1,6 @@
 package com.perfstation.jmeter;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,14 +55,14 @@ final class UploadAfterTest {
             return incompleteFile();
         }
         if (results.samples() == 0) {
-            delete();
+            PerfStationCli.delete(results.path);
             return new Outcome("The test has no samples, so the plugin did not upload a test run.", true);
         }
         System.out.println("PerfStation: the upload of " + results.samples() + " samples starts.");
         try {
             String id = cli.upload(results.path, note());
             LastRun.save(id, config.project, config.scenario);
-            delete();
+            PerfStationCli.delete(results.path);
             return new Outcome((missing > 0 ? "THE SAMPLES ARE NOT COMPLETE. " : "") + results.samples()
                     + " samples uploaded, " + missing + " not uploaded. " + PerfStationApi.runUrl(cli.url(), config, id),
                     missing > 0);
@@ -108,13 +107,5 @@ final class UploadAfterTest {
             writeError = writeError == null ? e : writeError;
         }
         return writeError == null;
-    }
-
-    private void delete() {
-        try {
-            Files.deleteIfExists(results.path);
-        } catch (IOException e) {
-            log.warn("The plugin cannot delete {}: {}", results.path, e.toString());
-        }
     }
 }

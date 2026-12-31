@@ -16,6 +16,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Uploads a file with results. The CLI reads the token only from its environment, so it is not in the command. */
 class PerfStationCli {
@@ -28,6 +30,20 @@ class PerfStationCli {
     private static final int REQUEST_LIMIT_MS = 300_000;
     private static final int UPLOAD_LIMIT_SECONDS = 420;
     private static final int MAX_MESSAGE = 500;
+
+    /** The exit codes after Ctrl+C and after a stop signal. A terminal sends Ctrl+C to JMeter and also to the CLI. */
+    private static final List<Integer> STOP_CODES = Arrays.asList(130, 143);
+    private static final Logger log = LoggerFactory.getLogger(PerfStationCli.class);
+
+    private static final class FailedException extends IOException {
+        private static final long serialVersionUID = 1L;
+        final int exitCode;
+
+        FailedException(int exitCode, String message) {
+            super("The PerfStation CLI failed with exit code " + exitCode + ". " + message);
+            this.exitCode = exitCode;
+        }
+    }
 
     private final PluginConfig config;
     /** The identity makes the upload repeatable: PerfStation does not create a second test run for the same one. */
@@ -60,7 +76,7 @@ class PerfStationCli {
             command.add("--dry-run");
             run(command, CHECK_LIMIT_SECONDS);
         } finally {
-            Files.deleteIfExists(example);
+            delete(example);
         }
     }
 
@@ -99,12 +115,25 @@ class PerfStationCli {
     /** Returns the ID of the test run. */
     String upload(Path file, String note) throws IOException {
         List<String> command = command(file, note);
-        command.addAll(1, Arrays.asList("--json", "--timeout=" + REQUEST_LIMIT_MS));
-        JsonElement id = parse(run(command, UPLOAD_LIMIT_SECONDS)).get("itemId");
+        command.add(1, "--json");
+        JsonElement id = parse(runUpload(command)).get("itemId");
         if (id == null || !id.isJsonPrimitive()) {
             throw new IOException("The answer of the PerfStation CLI has no test run ID");
         }
         return id.getAsString();
+    }
+
+    private String runUpload(List<String> command) throws IOException {
+        try {
+            return run(command, UPLOAD_LIMIT_SECONDS);
+        } catch (FailedException e) {
+            if (!stopped && !STOP_CODES.contains(e.exitCode)) {
+                throw e;
+            }
+            throw new IOException((stopped ? "JMeter stops now, and the upload did not end in time."
+                    : "Somebody stopped the upload.") + " PerfStation possibly has the test run, but the command below "
+                    + "does not create a second one.", e);
+        }
     }
 
     /** Ends an upload at the end of the JVM. PerfStation possibly has the test run already. */
@@ -142,6 +171,7 @@ class PerfStationCli {
         List<String> command = new ArrayList<>();
         command.add(config.cliPath);
         command.add("--base-url=" + url);
+        command.add("--timeout=" + REQUEST_LIMIT_MS);
         if (config.caCert != null) {
             command.add("--cacert=" + config.caCert);
         }
@@ -171,18 +201,22 @@ class PerfStationCli {
             }
             process.getOutputStream().close();
             waitFor(process, limitSeconds);
-            if (process.exitValue() != 0 && stopped) {
-                throw new IOException("JMeter stops now, and the upload did not end in time. PerfStation possibly has "
-                        + "the test run, but the command below does not create a second one.");
-            }
             if (process.exitValue() != 0) {
-                throw new IOException("The PerfStation CLI failed with exit code " + process.exitValue() + ". "
-                        + message(read(errors)));
+                throw new FailedException(process.exitValue(), message(read(errors)));
             }
             return read(output);
         } finally {
-            Files.deleteIfExists(output);
-            Files.deleteIfExists(errors);
+            delete(output);
+            delete(errors);
+        }
+    }
+
+    /** An error here must not hide the result of the CLI. On Windows, a program can still use the file. */
+    static void delete(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            log.warn("The plugin cannot delete {}: {}", file, e.toString());
         }
     }
 

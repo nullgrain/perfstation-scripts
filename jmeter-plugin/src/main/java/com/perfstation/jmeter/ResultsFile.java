@@ -3,6 +3,7 @@ package com.perfstation.jmeter;
 import java.io.BufferedWriter;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,8 +11,9 @@ import java.nio.file.Path;
 /** The samples of a test in a file with the CSV format of JMeter. The columns do not depend on the JMeter settings. */
 final class ResultsFile implements Closeable {
 
-    private static final String HEADER = "timeStamp,elapsed,label,responseCode,responseMessage,threadName,success,"
-            + "failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,Connect,Hostname";
+    /** PerfStation needs the thread name, the data type, the URL and the idle time to recognize transactions. */
+    private static final String HEADER = "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,"
+            + "success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect,Hostname";
 
     final Path path;
     private final BufferedWriter writer;
@@ -20,7 +22,8 @@ final class ResultsFile implements Closeable {
 
     ResultsFile() throws IOException {
         path = Files.createTempFile("perfstation-", ".csv");
-        writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8);
+        // Files.newBufferedWriter refuses a text with one half of a surrogate pair. This writer replaces the character.
+        writer = new BufferedWriter(new OutputStreamWriter(Files.newOutputStream(path), StandardCharsets.UTF_8));
         writer.write(HEADER);
         writer.write('\n');
     }
@@ -33,8 +36,9 @@ final class ResultsFile implements Closeable {
         // From the URL, the plugin sends only the host name.
         String url = sample.sutHostname == null ? null : "http://" + sample.sutHostname;
         Object[] values = {sample.timestamp, sample.elapsed, sample.label, sample.responseCode, sample.responseMessage,
-            sample.threadName, sample.success, sample.failureMessage, sample.bytes, sample.sentBytes,
-            sample.grpThreads, sample.allThreads, url, sample.latency, sample.connect, sample.hostname};
+            sample.threadName, sample.dataType, sample.success, sample.failureMessage, sample.bytes, sample.sentBytes,
+            sample.grpThreads, sample.allThreads, url, sample.latency, sample.idleTime, sample.connect,
+            sample.hostname};
         StringBuilder line = new StringBuilder();
         for (Object value : values) {
             line.append(line.length() == 0 ? "" : ",").append(value == null ? "" : quote(value.toString()));

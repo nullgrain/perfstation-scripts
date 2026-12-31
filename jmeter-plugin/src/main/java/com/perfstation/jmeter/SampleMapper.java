@@ -52,6 +52,8 @@ final class SampleMapper {
         URL url = result.getURL();
         sample.sutHostname = url == null ? null : text(url.getHost());
         sample.failureMessage = shortText(result.getFirstAssertionFailureMessage());
+        sample.dataType = text(result.getDataType());
+        sample.idleTime = count(result.getIdleTime());
         return sample;
     }
 
@@ -76,6 +78,11 @@ final class SampleMapper {
 
     private static String shortText(String value) {
         String stored = text(value);
-        return stored == null || stored.length() <= MAX_TEXT_LENGTH ? stored : stored.substring(0, MAX_TEXT_LENGTH);
+        if (stored == null || stored.length() <= MAX_TEXT_LENGTH) {
+            return stored;
+        }
+        // An emoji has two characters. Do not keep only the first one.
+        boolean dividesPair = Character.isHighSurrogate(stored.charAt(MAX_TEXT_LENGTH - 1));
+        return stored.substring(0, dividesPair ? MAX_TEXT_LENGTH - 1 : MAX_TEXT_LENGTH);
     }
 }

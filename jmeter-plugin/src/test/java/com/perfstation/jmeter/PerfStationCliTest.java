@@ -145,6 +145,33 @@ class PerfStationCliTest {
         assertEquals("\"say \\\"yes\\\"\"", PerfStationCli.quote("say \"yes\"", true));
     }
 
+    /** A terminal sends Ctrl+C also to the CLI, so the CLI can end before JMeter. */
+    @Test
+    void explainsAStoppedUpload() throws Exception {
+        for (String signal : new String[] {"INT", "TERM"}) {
+            script.answer("kill -" + signal + " $$; sleep 5");
+            String message = assertThrows(IOException.class, () -> cli().upload(results, null)).getMessage();
+            assertTrue(message.startsWith("Somebody stopped the upload. PerfStation possibly has the test run"), message);
+        }
+    }
+
+    /** The user runs the command after a failed upload, so it must not have less time than the plugin. */
+    @Test
+    void givesTheCommandTheSameTimeAsTheUpload() throws Exception {
+        PerfStationCli cli = cli();
+        cli.upload(results, null);
+
+        assertTrue(script.arguments().contains("--timeout=300000"), script.arguments().toString());
+        assertTrue(cli.describe(results, null).contains(" --timeout=300000 "), cli.describe(results, null));
+    }
+
+    /** On Windows, a program can still use the file. A directory with a file gives the same error on each system. */
+    @Test
+    void continuesWhenAFileStays() throws Exception {
+        PerfStationCli.delete(directory);
+        assertTrue(Files.exists(results));
+    }
+
     @Test
     void describesACommandForAShell() {
         String command = cli().describe(directory.resolve("it's.csv"), null);

@@ -90,6 +90,31 @@ class SampleMapperTest {
     }
 
     @Test
+    void doesNotCutAnEmojiIntoTwoHalves() {
+        String text = String.join("", java.util.Collections.nCopies(SampleMapper.MAX_TEXT_LENGTH - 1, "x"));
+        SampleResult result = result();
+        result.setResponseMessage(text + "\uD83D\uDE00 end");
+        assertEquals(text, mapper.map(result).responseMessage);
+
+        result.setResponseMessage(text.substring(1) + "\uD83D\uDE00 end");
+        assertEquals(text.substring(1) + "\uD83D\uDE00", mapper.map(result).responseMessage);
+    }
+
+    /** The API of PerfStation does not have these fields. */
+    @Test
+    void doesNotSendTheFieldsOfTheResultsFile() {
+        SampleResult result = result();
+        result.setDataType(SampleResult.TEXT);
+        result.setIdleTime(3_000);
+        Sample sample = mapper.map(result);
+
+        assertEquals("text", sample.dataType);
+        assertEquals(3_000, sample.idleTime);
+        JsonObject json = new Gson().toJsonTree(sample).getAsJsonObject();
+        assertEquals(new Gson().toJsonTree(mapper.map(result())).getAsJsonObject().keySet(), json.keySet());
+    }
+
+    @Test
     void refusesASampleThatTheListenerRejects() {
         SampleResult withoutLabel = result();
         withoutLabel.setSampleLabel(" ");
