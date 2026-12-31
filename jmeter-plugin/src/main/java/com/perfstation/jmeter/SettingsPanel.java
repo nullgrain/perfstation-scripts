@@ -103,7 +103,7 @@ final class SettingsPanel extends JPanel {
         JPanel cliGroup = group("PerfStation CLI");
         JTextField cli = field(PluginConfig.CLI_PATH, new TextField());
         addRow(cliGroup, "CLI path:", cli, browseButton(cli));
-        addNote(cliGroup, "Necessary only to send the results after the test. Other plugins can use it too.");
+        addNote(cliGroup, "Necessary to send the results after the test, and to analyze them in Feather Wand.");
 
         problem.setForeground(errorColor());
         problem.setAlignmentX(Component.LEFT_ALIGNMENT);

@@ -49,8 +49,9 @@ the plugin disables this listener, but does not delete it.
 | Project, scenario, environment | In the test plan, as the user-defined variables `perfstation.project`, `perfstation.scenario` and `perfstation.environment`. |
 | Server address, listener address, API token, CA certificate, CLI path | On this computer, in the file `user.properties` in the `bin` directory of JMeter. They are not in the test plan. |
 
-- The CLI path is the name or the full path of the PerfStation CLI. It is necessary only to send the
-  results after the test. The JMeter property is `perfstation.cliPath`, and other plugins can read it.
+- The CLI path is the name or the full path of the PerfStation CLI. It is necessary to send the results
+  after the test, and to analyze them in the Feather Wand plugin. The JMeter property is
+  `perfstation.cliPath`, and other plugins can read it.
 - The token in `user.properties` is plain text. On a computer that other people use, leave the field
   empty, and use the environment variable `PERFSTATION_API_TOKEN`.
 - JMeter uses the same settings without a window. A JMeter property from the
