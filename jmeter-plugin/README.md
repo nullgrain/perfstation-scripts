@@ -32,6 +32,9 @@ In a distributed test, only the controller needs the plugin and the API token.
    different scenario.
 4. Enter the server address and the API token. To send the results
    [after the test](#send-the-results-after-the-test), you can leave them empty and use the settings of the CLI.
+   If PerfStation has a self-signed certificate or a certificate from your own certificate authority, also select
+   the PEM file in **CA certificate**. For the installation from the quick start guide, this is
+   `local/tls/fullchain.pem`.
 5. In **Send the results**, select **During the test** or **After the test, with the PerfStation CLI**,
    and click **OK**.
 6. Save the test plan and start the test.

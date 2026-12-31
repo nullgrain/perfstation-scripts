@@ -91,10 +91,39 @@ class PerfStationApiTest {
                 api.startRun();
                 assertEquals(1, server.requests.size());
             }
+            String problem = "Java cannot verify the certificate of the server 127.0.0.1:" + server.port();
             try (PerfStationApi api = new PerfStationApi(server.config())) {
-                assertThrows(SSLException.class, api::startRun);
-                assertEquals(1, server.requests.size());
+                assertEquals(problem + ". If it is a self-signed certificate or a certificate from your own certificate "
+                        + "authority, set the CA certificate in the PerfStation settings or the parameter "
+                        + "perfstation.ca.cert", assertThrows(SSLException.class, api::startRun).getMessage());
             }
+            String other = Paths.get(PerfStationApiTest.class.getResource("/ca.pem").toURI()).toString();
+            try (PerfStationApi api = new PerfStationApi(
+                    FakePerfStation.config(server.url(), PluginConfig.CA_CERT, other))) {
+                assertEquals(problem + " with the file " + other + ". Examine the CA certificate in the PerfStation "
+                        + "settings or the parameter perfstation.ca.cert",
+                        assertThrows(SSLException.class, api::startRun).getMessage());
+            }
+            assertEquals(1, server.requests.size());
+        }
+    }
+
+    /** A CA certificate does not help, so the message must not ask for it. */
+    @Test
+    void keepsTheMessageForADifferentHostName() throws Exception {
+        Path store = directory.resolve("server.p12");
+        Path certificate = directory.resolve("server.pem");
+        keytool("-genkeypair", "-alias", "server", "-keyalg", "RSA", "-dname", "CN=other", "-ext",
+                "SAN=DNS:other.example.com", "-storetype", "PKCS12", "-keystore", store.toString());
+        keytool("-exportcert", "-rfc", "-alias", "server", "-keystore", store.toString(), "-file",
+                certificate.toString());
+
+        try (FakePerfStation server = FakePerfStation.withTls(serverContext(store));
+                PerfStationApi api = new PerfStationApi(
+                        FakePerfStation.config(server.url(), PluginConfig.CA_CERT, certificate.toString()))) {
+            String message = assertThrows(SSLException.class, api::startRun).getMessage();
+            assertTrue(message.contains("other.example.com"), message);
+            assertFalse(message.contains("CA certificate"), message);
         }
     }
 
