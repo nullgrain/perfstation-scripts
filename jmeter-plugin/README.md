@@ -189,15 +189,17 @@ For the installation from the quick start guide, set `perfstation.ca.cert` to th
 
 ## What the plugin sends
 
-The plugin sends one sample for each sampler and for each transaction. It does not send sub-results,
-response data, headers or URLs. From the URL, it sends only the host name.
+The plugin sends one sample for each sampler and for each transaction. It does not send the sub-results
+of a sampler, for example redirects, and no response data, headers or URLs. From the URL, it sends
+only the host name.
 
 - With **Transaction Controllers**, the two ways to send the results give different numbers. In an
   uploaded file, PerfStation can find the requests of a transaction, and then counts only the requests in
   the numbers of the full test run. For results that the plugin sends during the test, it counts the
   transactions and their requests together.
-- With **Generate parent sample** in a Transaction Controller, the requests are sub-results of the
-  transaction. PerfStation then gets only the transaction. The JTL file has the requests too.
+- With **Generate parent sample** in a Transaction Controller, JMeter gives the plugin only the
+  transaction, and the requests are its sub-results. After the test, the plugin uploads the transaction
+  and its requests. During the test, it sends only the transaction.
 - PerfStation cannot store a number above 2,147,483,647. The plugin omits such a value.
 - The plugin shortens a response message and an assertion message to 4,096 characters.
 - PerfStation cannot store a sample without a label. The plugin counts it as not stored.

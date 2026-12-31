@@ -256,6 +256,80 @@ class PerfStationBackendListenerClientTest {
         assertTrue(dialogs.isEmpty());
     }
 
+    private static SampleResult result(String label, SampleResult... parts) {
+        SampleResult result = SampleResult.createTestSample(1_770_001_445_123L, 1_770_001_445_200L);
+        result.setSampleLabel(label);
+        result.setDataType(SampleResult.TEXT);
+        for (SampleResult part : parts) {
+            result.addSubResult(part, false);
+        }
+        return result;
+    }
+
+    /** A transaction with "Generate parent sample": JMeter gives the listener only this one result. */
+    private static SampleResult transaction(String label, SampleResult... requests) {
+        SampleResult transaction = result(label, requests);
+        transaction.setResponseMessage("Number of samples in transaction : " + requests.length
+                + ", number of failing samples : 0");
+        transaction.setDataType("");
+        return transaction;
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void uploadsTheRequestsOfATransaction(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        client.setupTest(context);
+        client.handleSampleResults(Arrays.asList(
+                transaction("Buy", result("Cart"), transaction("Pay", result("Card"), result("Confirm"))),
+                result("Home", result("Redirect"))), context);
+        client.teardownTest(context);
+
+        List<String> labels = cli.file().stream().skip(1).map(row -> row.split(",")[2]).collect(Collectors.toList());
+        assertEquals(Arrays.asList("Buy", "Cart", "Pay", "Card", "Confirm", "Home"), labels);
+        assertTrue(log.toString().contains("PerfStation: 6 samples uploaded, 0 not uploaded. "));
+    }
+
+    /** For example at the end of the duration of a thread group. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void uploadsTheRequestsOfAnInterruptedTransaction(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        SampleResult transaction = transaction("Buy", result("Cart"));
+        transaction.setResponseMessage("");
+        client.setupTest(context);
+        client.handleSampleResults(Collections.singletonList(transaction), context);
+        client.teardownTest(context);
+
+        assertEquals(3, cli.file().size());
+        assertTrue(cli.file().get(2).contains(",Cart,"), cli.file().get(2));
+    }
+
+    /** An exception here would stop the worker of JMeter. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void acceptsASampleWithoutTexts(@TempDir Path directory) throws Exception {
+        FakeCli cli = sendAfterTheTest(directory);
+        SampleResult sample = result("GET /health");
+        sample.setResponseMessage(null);
+        sample.setDataType(null);
+        client.setupTest(context);
+        client.handleSampleResults(Collections.singletonList(sample), context);
+        client.teardownTest(context);
+
+        assertEquals(2, cli.file().size());
+    }
+
+    /** During the test, PerfStation would count the transaction and its requests together. */
+    @Test
+    void sendsOnlyTheTransactionDuringTheTest() throws Exception {
+        client.setupTest(context);
+        client.handleSampleResults(Collections.singletonList(transaction("Buy", result("Cart"), result("Pay"))), context);
+        client.teardownTest(context);
+
+        assertEquals(Collections.singletonList("Buy"), server.stored);
+    }
+
     @Test
     @DisabledOnOs(OS.WINDOWS)
     void needsAnAddressForTheCli(@TempDir Path directory) throws Exception {

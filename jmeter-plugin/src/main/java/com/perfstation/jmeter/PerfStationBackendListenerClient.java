@@ -13,6 +13,7 @@ import org.apache.jmeter.config.Arguments;
 import javax.swing.JOptionPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
+import org.apache.jmeter.control.TransactionController;
 import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.engine.util.CompoundVariable;
 import org.apache.jmeter.functions.InvalidVariableException;
@@ -244,17 +245,44 @@ public class PerfStationBackendListenerClient extends AbstractBackendListenerCli
         }
         for (SampleResult result : results) {
             findSecondCopy(result);
-            Sample sample = null;
-            try {
-                sample = mapper.map(result);
-            } catch (RuntimeException e) {
-                log.error("The plugin cannot read a sample", e);
-            }
             if (upload == null) {
-                sender.add(sample);
+                sender.add(map(result));
             } else {
-                upload.add(sample);
+                addToUpload(result);
             }
+        }
+    }
+
+    /**
+     * With "Generate parent sample", JMeter gives the requests of a transaction only as its sub-results. In a file,
+     * PerfStation finds the requests of a transaction, so it does not count them two times. For samples that it
+     * receives during the test, it cannot do this.
+     */
+    private void addToUpload(SampleResult result) {
+        upload.add(map(result));
+        if (TransactionController.isFromTransactionController(result) || isInterruptedTransaction(result)) {
+            for (SampleResult request : result.getSubResults()) {
+                addToUpload(request);
+            }
+        }
+    }
+
+    /** When a test ends during a transaction, JMeter gives the transaction without its message. */
+    private static boolean isInterruptedTransaction(SampleResult result) {
+        return isEmpty(result.getResponseMessage()) && result.getURL() == null && isEmpty(result.getDataType());
+    }
+
+    private static boolean isEmpty(String text) {
+        return text == null || text.isEmpty();
+    }
+
+    /** Returns null for a sample that PerfStation cannot store. */
+    private Sample map(SampleResult result) {
+        try {
+            return mapper.map(result);
+        } catch (RuntimeException e) {
+            log.error("The plugin cannot read a sample", e);
+            return null;
         }
     }
 
